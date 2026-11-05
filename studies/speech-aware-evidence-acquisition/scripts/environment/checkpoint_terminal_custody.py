@@ -1,8 +1,4 @@
-"""Read-only primitives for checkpoint terminal custody.
-
-The complete terminal evidence contract is not yet implemented.  In particular,
-individual successful checks below must never be used to authorize a successor.
-"""
+"""Read-only checkpoint terminal custody verification."""
 from __future__ import annotations
 
 import json
@@ -58,6 +54,8 @@ def inspect_generation(*, data_root, plan, arm, source_root=None):
         if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
             raise ValueError('generation audio usage is invalid')
         audio.append(seconds)
+    if any(p not in intents and p not in responses and not p.name.endswith('.fit.json') for p in files):
+        raise ValueError('unexpected generation journal file')
     if responses != expected:
         raise ValueError('orphan generation response')
     actual = attempt.get('actual', {})
@@ -81,7 +79,7 @@ def inspect_checkpoint(*, path, sha256, plan):
 
 
 def inspect_fit(*, journal, prepared_root, logical_prepared_root, fit_plan,
-                session_identity, max_contacts, roster):
+                session_identity, max_contacts, roster, expected_inputs=None, session_id=None):
     """Join a raw-speech FIT run in both directions, without contacting it.
 
     The caller must independently authenticate the plan, roster, limits, session,
@@ -138,6 +136,13 @@ def inspect_fit(*, journal, prepared_root, logical_prepared_root, fit_plan,
     for artifact in sorted(artifacts):
         doc = json.loads(artifact.read_bytes())
         inputs, native = doc['inputs'], doc['inputs']['native_contact']
+        if expected_inputs is not None:
+            for key in ('config_sha256', 'split_identity_hash'):
+                if inputs.get(key) != expected_inputs.get(key):
+                    raise ValueError('FIT scientific configuration differs')
+            for key in ('implementation', 'runtime_receipt', 'required_identity'):
+                if inputs['sources'].get(key) != expected_inputs['sources'].get(key):
+                    raise ValueError('FIT source identity differs')
         output = load_artifact(artifact, expected_sha256=digest(artifact.read_bytes()),
                                kind='request-fit', inputs=inputs)
         if doc['contact_class'] != 'tokenizer' or inputs['fit_plan'] != asdict(fit_plan):
@@ -166,6 +171,7 @@ def inspect_fit(*, journal, prepared_root, logical_prepared_root, fit_plan,
                     or event.get('contact_identity_sha256') != identity
                     or event.get('method') != 'POST' or event.get('route') != '/tokenize'
                     or event.get('session_id') != output.get('session_id')
+                    or (session_id is not None and event.get('session_id') != session_id)
                     or type(event.get('contact')) is not int or event['contact'] < 1):
                 raise ValueError('FIT endpoint identity or route differs')
             sequences.append(event['contact'])
@@ -272,24 +278,43 @@ def inspect_settlement(*, reconciliation, lease, attempt, observed):
             or sorted(rec.get('observed_requests', [])) != sorted(observed)
             or len(set(rec.get('observed_requests', []))) != len(observed)
             or rec.get('no_model_calls') is not True
+            or not isinstance(quiet.get('time'), (int, float)) or not math.isfinite(quiet['time']) or quiet['time'] <= 0
             or not isinstance(quiet, dict) or quiet.get('established_connections') != []
             or not isinstance(quiet.get('queues'), dict) or not quiet['queues']):
         raise ValueError('settlement receipt or preserved lease differs')
     for metrics in quiet['queues'].values():
-        if (not isinstance(metrics, dict) or not metrics
+        if (not isinstance(metrics, dict) or set(metrics) != {'vllm:num_requests_running','vllm:num_requests_waiting'}
                 or any(type(v) not in (int, float) or not math.isfinite(v) or v != 0 for v in metrics.values())):
             raise ValueError('settlement queues are not quiet')
     return lock
 
 
 def validate_terminal_custody(*, cfg, candidate, plan, data):
-    """Fail closed until authenticated ancestor and FIT plan closure is complete."""
-    evidence = cfg['terminal']['evidence']
+    """Verify pinned, settled raw-speech predecessor custody without writes.
+
+    This authenticates recorded evidence, not current remote process liveness;
+    the launcher must recheck the real guard, lease, and deployment at startup.
+    """
+    from dataclasses import asdict, replace
+    from speech_aware_evidence_acquisition.contracts import ExecutionPlan
+    from speech_aware_evidence_acquisition.core.session.vllm_resident import required_identity
+    from speech_aware_evidence_acquisition.core.flight.resume import resume_declarations_from_document
+    from speech_aware_evidence_acquisition.core.flight.checkpoint_compatibility import (
+        CheckpointCompatibility, ImageReleaseCompatibility, MultiCheckpointCompatibility,
+        STUDY_PREFIX, authenticated_old_config, validate_bridge_declarations)
+    from speech_aware_evidence_acquisition.core.roster import verify_roster
+    from speech_aware_evidence_acquisition.core.preparation import artifact_inputs
+
+    terminal = cfg['terminal']
+    evidence = terminal['evidence']
     if not isinstance(evidence, list) or not evidence:
         raise ValueError('terminal evidence required')
-    documents = []
+    blobs, documents = {}, []
     for pin in evidence:
         blob = _pinned(pin)
+        if pin['path'] in blobs:
+            raise ValueError('duplicate evidence path')
+        blobs[pin['path']] = (pin['sha256'], blob)
         try:
             doc = json.loads(blob)
         except (ValueError, UnicodeError):
@@ -298,6 +323,164 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
             documents.append(doc)
     if len(documents) != 1:
         raise ValueError('one terminal custody index required')
-    document = documents[0]
-    inventory_snapshot(document['inventory'])
-    raise ValueError('terminal custody is incomplete: authenticated ancestor configuration and FIT plan closure are not verified; finalize remains held')
+    index = documents[0]
+    if set(index) != {'schema', 'ancestors', 'inventory'} or not isinstance(index['ancestors'], list):
+        raise ValueError('invalid custody index')
+    def evidence_blob(pin):
+        if not isinstance(pin, dict) or set(pin) != {'path', 'sha256'} or pin['path'] not in blobs:
+            raise ValueError('referenced pin missing from evidence')
+        if blobs[pin['path']][0] != pin['sha256']:
+            raise ValueError('referenced pin differs')
+        return _pinned(pin)
+    before = inventory_snapshot(index['inventory'])
+    declarations = resume_declarations_from_document(terminal['resume_from'])
+    bridge = CheckpointCompatibility.from_document(terminal['bridge'], attempt_id=cfg['target']['attempt_id'])
+    validate_bridge_declarations(bridge, declarations)
+    bridges = bridge.bridges if isinstance(bridge, MultiCheckpointCompatibility) else {declarations[0].attempt_id: bridge}
+    expected = {d.attempt_id: d for d in declarations}
+    ancestors = index['ancestors']
+    if (len(ancestors) != len(expected) or any(not isinstance(a, dict) for a in ancestors)
+            or {a.get('attempt_id') for a in ancestors} != set(expected)):
+        raise ValueError('ancestor set differs from resume declarations')
+    roots = {str(Path(x['root'])) for x in index['inventory']}
+    results, graph = [], {}
+    for a in ancestors:
+        if set(a) != {'attempt_id','plan','checkpoint','generation_root','prepared_root',
+                      'logical_prepared_root','roster','bridge_key','reconciliation','lease'}:
+            raise ValueError('invalid ancestor fields')
+        aid = a['attempt_id']
+        if a['bridge_key'] != aid or not isinstance(bridges[aid], ImageReleaseCompatibility):
+            raise ValueError('authenticated image release bridge required')
+        old_bridge = bridges[aid]
+        files = old_bridge.old_source()
+        registered = json.loads(evidence_blob(a['plan']))
+        raw_plan = dict(registered['execution_plan'])
+        if 'owner_allowance' in registered:
+            if 'owner_allowance' in raw_plan and raw_plan['owner_allowance'] != registered['owner_allowance']:
+                raise ValueError('plan allowance differs')
+            raw_plan['owner_allowance'] = registered['owner_allowance']
+        source = ExecutionPlan(**raw_plan).validate(source_root=cfg['repo'])
+        if source.run_id != candidate['run_id'] or source.attempt_id != aid:
+            raise ValueError('ancestor plan identity differs')
+        if aid == candidate['attempt_id'] and registered != plan:
+            raise ValueError('registered source plan differs from compiler input')
+        cp = a['checkpoint']
+        evidence_blob(cp)
+        if cp['sha256'] != expected[aid].checkpoint_sha256:
+            raise ValueError('checkpoint declaration differs')
+        doc = inspect_checkpoint(path=cp['path'], sha256=cp['sha256'], plan=source)
+        old_docs, composed = authenticated_old_config(files, old_bridge.predecessor_fragments, doc.header,
+                                                       old_bridge.evidence['startup_data_root'])
+        if registered.get('composed_config_hash') != doc.header.get('config_hash'):
+            raise ValueError('registered configuration and checkpoint differ')
+        if aid == candidate['attempt_id'] and (candidate.get('protocol_hash', source.protocol_hash) != source.protocol_hash
+                or candidate.get('split_identity_hash', source.split_identity_hash) != source.split_identity_hash
+                or candidate.get('composed_config_hash', composed.config_hash) != composed.config_hash):
+            raise ValueError('candidate science identity differs')
+        values = composed.values
+        cells = old_docs['experiment']['cells']
+        if len(cells) != 1 or cells[0].get('run_id') != source.run_id or cells[0].get('attempt_id') != aid:
+            raise ValueError('authenticated predecessor cell differs')
+        inherited = cells[0].get('resume_from')
+        previous = resume_declarations_from_document(inherited) if inherited is not None else ()
+        if any(d.attempt_id not in expected or expected[d.attempt_id].checkpoint_sha256 != d.checkpoint_sha256 for d in previous):
+            raise ValueError('ancestor declaration omitted or changed')
+        graph[aid] = {d.attempt_id for d in previous}
+        if values.get('arm') != 'raw-speech-agent-native-tools':
+            raise ValueError('only raw-speech native custody is supported')
+        if values.get('prepared_execution_units') is not None:
+            raise ValueError('execution-unit FIT requires separate custody verification')
+        spec = values['native_contact_fit']
+        policy = values['policy']
+        policy_path = STUDY_PREFIX + 'configs/policy/' + policy + '.json'
+        program = json.loads(files[policy_path])
+        if program.get('program_id') != policy or program.get('stop_rule') != 'native-role-episode':
+            raise ValueError('authenticated phase program differs')
+        roster = json.loads(evidence_blob(a['roster']))
+        if (verify_roster(roster) != source.split_identity_hash
+                or roster.get('carrier_lock_key') != source.carrier_lock_key
+                or roster.get('split_role') != source.split_role):
+            raise ValueError('roster and plan differ')
+        ids = [x['sample_id'] for x in roster['items']]
+        cap = spec['contact_cap']
+        if type(program.get('max_contacts')) is not int or program['max_contacts'] < 2 or type(cap) is not int or cap != len(ids) * program['max_contacts']:
+            raise ValueError('authenticated FIT cap differs')
+        fit_plan = replace(source, run_id=spec['run_id'], attempt_id=spec['attempt_id'], planned_model_calls=cap)
+        generation_root = Path(a['generation_root'])
+        journal = ContactJournal(generation_root, source, values['arm'], source_root=cfg['repo'])
+        attempt_path = AttemptStore(generation_root/'attempts').handle(source.run_id, aid).path
+        cp_path = Path(cp['path'])
+        if Path(a['logical_prepared_root']) != Path(old_bridge.evidence['startup_data_root'])/'prepared'/fit_plan.run_id/fit_plan.attempt_id:
+            raise ValueError('logical FIT directory differs from startup data root')
+        required_roots = {str(journal.root), str(attempt_path.parent), str(cp_path.parent), str(Path(a['prepared_root']))}
+        if not required_roots <= roots:
+            raise ValueError('inventory does not cover all custody roots')
+        if any(str(root) != str(Path(root).resolve()) for root in required_roots):
+            raise ValueError('custody roots must be absolute and contain no symlinks')
+        if before[str(attempt_path.parent)].get(attempt_path.name) != hashlib.sha256(attempt_path.read_bytes()).hexdigest():
+            raise ValueError('attempt missing from inventory')
+        if before[str(cp_path.parent)].get(cp_path.name) != cp['sha256']:
+            raise ValueError('checkpoint missing from inventory')
+        if cp_path != generation_root/'runs'/source.run_id/aid/(source.run_id+'.rows.ckpt.jsonl'):
+            raise ValueError('checkpoint is outside mapped attempt directory')
+        observed = inspect_generation(data_root=generation_root, plan=source, arm=values['arm'], source_root=cfg['repo'])
+        attempt = json.loads(attempt_path.read_bytes())
+        evidence_blob(a['reconciliation']); evidence_blob(a['lease'])
+        lease = inspect_settlement(reconciliation=a['reconciliation'], lease=a['lease'], attempt=attempt,
+                                   observed=observed['observed_requests'])
+        custody_files = sorted(journal.root.glob('*.fit.json'))
+        if not custody_files:
+            raise ValueError('FIT session identity cannot be authenticated without custody')
+        first = json.loads(custody_files[0].read_bytes())
+        session = first['session_identity']
+        inputs = first['inputs']
+        if (inputs.get('split_identity_hash') != source.split_identity_hash
+                or inputs.get('config_sha256') != artifact_inputs(config=values, split_identity_hash=source.split_identity_hash, sources={})['config_sha256']):
+            raise ValueError('FIT session or composed config differs')
+        runtime_path = session.get('runtime_receipt_relpath')
+        if not isinstance(runtime_path, str) or runtime_path.startswith('/') or '..' in Path(runtime_path).parts:
+            raise ValueError('invalid runtime receipt path')
+        runtime_blob = files[STUDY_PREFIX + 'docs/' + runtime_path]
+        runtime_pins = [p for p in evidence if p['sha256'] == hashlib.sha256(runtime_blob).hexdigest()]
+        if len(runtime_pins) != 1 or evidence_blob(runtime_pins[0]) != runtime_blob:
+            raise ValueError('authenticated runtime receipt evidence missing')
+        runtime_receipt = json.loads(runtime_blob)
+        if runtime_receipt != inputs['sources']['runtime_receipt']:
+            raise ValueError('FIT runtime receipt differs from authenticated source')
+        reconstructed = required_identity(fragment=old_docs['model'],
+            model_fragment=old_bridge.predecessor_fragments['model'], runtime_receipt=runtime_receipt,
+            receipt_path=runtime_pins[0]['path'], host=session['host'], port=session['port'])
+        if reconstructed != session:
+            raise ValueError('FIT serving identity differs from authenticated receipt')
+        implementation = {'runtime':'core/flight/runtime.py','transport':'core/model/transport.py',
+            'preparation_fit':'core/preparation_fit.py','preparation':'core/preparation.py','config':'core/config.py',
+            'runtime_view':'rails/adapters/runtime_view.py','core_client':'rails/core_client.py',
+            'speech_features':'core/model/speech_features.py'}
+        prefix = STUDY_PREFIX + 'src/speech_aware_evidence_acquisition/'
+        wanted = {k:hashlib.sha256(files[prefix+v]).hexdigest() for k,v in implementation.items()}
+        if inputs['sources']['implementation'] != wanted:
+            raise ValueError('FIT implementation differs from authenticated source')
+        fit = inspect_fit(journal=journal, prepared_root=a['prepared_root'], logical_prepared_root=a['logical_prepared_root'],
+                          fit_plan=fit_plan, session_identity=session, max_contacts=program['max_contacts'], roster=ids,
+                          expected_inputs=inputs, session_id=lease['session_id'])
+        if fit['missing_custody']:
+            raise ValueError('FIT returned but missing custody: not recoverable')
+        results.append({'generation': observed, 'fit':fit, 'checkpoint_sha256':doc.sha256,
+                        'checkpoint_complete_rows':doc.complete_rows, 'lease_session_id':lease['session_id']})
+    visited, visiting = set(), set()
+    def visit(node):
+        if node in visiting:
+            raise ValueError('cyclic checkpoint ancestry')
+        if node not in visited:
+            visiting.add(node)
+            for parent in graph[node]: visit(parent)
+            visiting.remove(node); visited.add(node)
+    for node in graph: visit(node)
+    if inventory_snapshot(index['inventory']) != before:
+        raise ValueError('inventory changed during audit')
+    for pin in evidence: _pinned(pin)
+    return {'schema':'saea-checkpoint-terminal-custody-result-v1', 'ancestors':results,
+            'generation_calls':sum(x['generation']['actual']['calls'] for x in results),
+            'generation_audio_seconds':math.fsum(x['generation']['actual']['audio_seconds'] for x in results),
+            'fit_endpoint_calls':sum(x['fit']['endpoint_calls'] for x in results),
+            'activation_authorized':False, 'requires_live_guard_and_deployment_check':True}
