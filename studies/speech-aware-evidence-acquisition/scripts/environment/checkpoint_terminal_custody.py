@@ -6,6 +6,8 @@ individual successful checks below must never be used to authorize a successor.
 from __future__ import annotations
 
 import json
+import hashlib
+import re
 import math
 import os
 from pathlib import Path
@@ -210,5 +212,92 @@ def inspect_fit(*, journal, prepared_root, logical_prepared_root, fit_plan,
             'missing_custody': sum(x['status'] != 'success_recoverable' for x in results)}
 
 
+
+def _pinned(pin):
+    if (not isinstance(pin, dict) or set(pin) != {'path', 'sha256'}
+            or not isinstance(pin['path'], str) or not Path(pin['path']).is_absolute()
+            or not isinstance(pin['sha256'], str) or not re.fullmatch('[0-9a-f]{64}', pin['sha256'])):
+        raise ValueError('invalid exact evidence pin')
+    path = Path(pin['path'])
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('missing or redirected evidence')
+    blob = path.read_bytes()
+    if hashlib.sha256(blob).hexdigest() != pin['sha256']:
+        raise ValueError('evidence pin changed')
+    return blob
+
+
+def inventory_snapshot(inventory):
+    """Check exact bounded directory trees and all their bytes, read-only."""
+    if not isinstance(inventory, list) or not inventory:
+        raise ValueError('inventory roots required')
+    seen, result = set(), {}
+    for item in inventory:
+        if not isinstance(item, dict) or set(item) != {'root', 'files'} or not isinstance(item['files'], dict):
+            raise ValueError('invalid inventory record')
+        root = Path(item['root'])
+        if not root.is_absolute() or root.is_symlink() or not root.is_dir() or root in seen:
+            raise ValueError('invalid inventory root')
+        seen.add(root)
+        actual = {}
+        for parent, dirs, files in os.walk(root, followlinks=False):
+            for name in dirs:
+                if (Path(parent) / name).is_symlink():
+                    raise ValueError('inventory directory symlink')
+            for name in files:
+                p = Path(parent) / name
+                if p.is_symlink() or not p.is_file():
+                    raise ValueError('inventory non-regular file')
+                actual[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+        if actual != item['files']:
+            raise ValueError('inventory set or hash changed')
+        result[str(root)] = actual
+    return result
+
+
+def inspect_settlement(*, reconciliation, lease, attempt, observed):
+    """Check the native stale-lease settlement receipt against preserved bytes."""
+    rec = json.loads(_pinned(reconciliation))
+    blob = _pinned(lease)
+    lock = json.loads(blob)
+    state = rec['state']
+    quiet = rec['quiescence']
+    if (not isinstance(rec.get('container'), str) or not rec['container']
+            or state.get('Running') is not False or state.get('Status') != 'exited' or state.get('Pid') != 0
+            or rec.get('attempt') != attempt or attempt.get('state') != 'ABORTED'
+            or lock.get('run_id') != attempt.get('run_id') or lock.get('attempt_id') != attempt.get('attempt_id')
+            or type(lock.get('pid')) is not int or lock['pid'] < 1
+            or not isinstance(lock.get('session_id'), str) or not lock['session_id']
+            or rec.get('lease_sha256') != hashlib.sha256(blob).hexdigest()
+            or sorted(rec.get('observed_requests', [])) != sorted(observed)
+            or len(set(rec.get('observed_requests', []))) != len(observed)
+            or rec.get('no_model_calls') is not True
+            or not isinstance(quiet, dict) or quiet.get('established_connections') != []
+            or not isinstance(quiet.get('queues'), dict) or not quiet['queues']):
+        raise ValueError('settlement receipt or preserved lease differs')
+    for metrics in quiet['queues'].values():
+        if (not isinstance(metrics, dict) or not metrics
+                or any(type(v) not in (int, float) or not math.isfinite(v) or v != 0 for v in metrics.values())):
+            raise ValueError('settlement queues are not quiet')
+    return lock
+
+
 def validate_terminal_custody(*, cfg, candidate, plan, data):
-    raise ValueError('terminal custody is incomplete: ancestry, evidence and stable inventory are not verified; finalize remains held')
+    """Fail closed until authenticated ancestor and FIT plan closure is complete."""
+    evidence = cfg['terminal']['evidence']
+    if not isinstance(evidence, list) or not evidence:
+        raise ValueError('terminal evidence required')
+    documents = []
+    for pin in evidence:
+        blob = _pinned(pin)
+        try:
+            doc = json.loads(blob)
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(doc, dict) and doc.get('schema') == 'saea-checkpoint-terminal-custody-v1':
+            documents.append(doc)
+    if len(documents) != 1:
+        raise ValueError('one terminal custody index required')
+    document = documents[0]
+    inventory_snapshot(document['inventory'])
+    raise ValueError('terminal custody is incomplete: authenticated ancestor configuration and FIT plan closure are not verified; finalize remains held')

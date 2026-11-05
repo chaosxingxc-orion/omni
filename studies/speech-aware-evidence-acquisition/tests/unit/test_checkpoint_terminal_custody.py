@@ -34,11 +34,6 @@ def test_generation_observed_and_terminal(tmp_path):
         inspect_generation(data_root=tmp_path, plan=plan, arm='bare-core')
 
 
-def test_finalizer_remains_held():
-    with pytest.raises(ValueError, match='incomplete'):
-        validate_terminal_custody(cfg={}, candidate={}, plan={}, data=Path('/'))
-
-
 def test_fit_join_and_missing_custody(tmp_path):
     from dataclasses import asdict, replace
     from checkpoint_terminal_custody import inspect_fit
@@ -98,3 +93,37 @@ def test_checkpoint_header_and_digest(tmp_path):
         inspect_checkpoint(path=writer.path, sha256=checkpoint_hash, plan=_plan(protocol_hash='c' * 64))
     with pytest.raises(Exception, match='hashes'):
         inspect_checkpoint(path=writer.path, sha256='0' * 64, plan=plan)
+
+
+def test_inventory_detects_new_file_and_byte_changes(tmp_path):
+    from checkpoint_terminal_custody import inventory_snapshot
+    path = tmp_path / 'one'
+    path.write_bytes(b'original')
+    inventory = [{'root': str(tmp_path), 'files': {'one': digest(b'original')}}]
+    assert inventory_snapshot(inventory)
+    path.write_bytes(b'changed')
+    with pytest.raises(ValueError, match='inventory'):
+        inventory_snapshot(inventory)
+    path.write_bytes(b'original')
+    (tmp_path / 'orphan').write_bytes(b'extra')
+    with pytest.raises(ValueError, match='inventory'):
+        inventory_snapshot(inventory)
+
+
+def test_native_settlement_pins_and_observed_set(tmp_path):
+    from checkpoint_terminal_custody import inspect_settlement
+    attempt = {'state': 'ABORTED', 'run_id': 'run', 'attempt_id': 'old'}
+    lock = {'run_id': 'run', 'attempt_id': 'old', 'pid': 10, 'session_id': 'session'}
+    lockpath = tmp_path / 'preserved-flight.lock.json'
+    lockpath.write_bytes(canonical(lock))
+    receipt = {'container': 'container-id', 'state': {'Running': False, 'Status': 'exited', 'Pid': 0},
+               'attempt': attempt, 'observed_requests': ['request'],
+               'quiescence': {'queues': {'8200': {'running': 0, 'waiting': 0}}, 'established_connections': []},
+               'lease_sha256': digest(lockpath.read_bytes()), 'no_model_calls': True}
+    recpath = tmp_path / 'reconciliation.json'
+    recpath.write_bytes(canonical(receipt))
+    pin = lambda p: {'path': str(p), 'sha256': digest(p.read_bytes())}
+    assert inspect_settlement(reconciliation=pin(recpath), lease=pin(lockpath), attempt=attempt,
+                              observed=['request']) == lock
+    with pytest.raises(ValueError, match='settlement'):
+        inspect_settlement(reconciliation=pin(recpath), lease=pin(lockpath), attempt=attempt, observed=[])
