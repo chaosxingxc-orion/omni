@@ -85,7 +85,7 @@ def _publish_directory(source, destination):
 
 
 @contextmanager
-def asset_environment(manifest):
+def asset_environment(manifest, *, width=None, profile=None):
     keys = ('SAEA_EXPERIMENT_MANIFEST', 'SAEA_EXPERIMENT_MANIFEST_SHA256',
             'SAEA_EXPERIMENT_WORKSPACE', 'SAEA_EXPERIMENT_WORKSPACE_MANIFEST',
             'SAEA_EXPERIMENT_WORKSPACE_SHA256', 'SAEA_ADMITTED_LEVEL', 'SAEA_DEPLOYMENT_PROFILE')
@@ -95,6 +95,12 @@ def asset_environment(manifest):
             os.environ.pop(key, None)
         os.environ['SAEA_EXPERIMENT_MANIFEST'] = str(manifest)
         os.environ['SAEA_EXPERIMENT_MANIFEST_SHA256'] = digest(manifest.read_bytes())
+        if width is not None:
+            require(type(width) is int and 1 <= width <= 128, 'invalid admitted width')
+            os.environ['SAEA_ADMITTED_LEVEL'] = str(width)
+        if profile is not None:
+            require(isinstance(profile, str) and profile, 'invalid deployment profile')
+            os.environ['SAEA_DEPLOYMENT_PROFILE'] = profile
         yield
     finally:
         for key, value in previous.items():
@@ -102,6 +108,108 @@ def asset_environment(manifest):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+def _successor_plan_documents(*, candidate, plan, baseline, experiment, target,
+                              supply, repo):
+    """Build the independent plans consumed by external admission.
+
+    The predecessor generation plan remains byte-for-byte in the asset set. The
+    two documents below are new registered plans with the same scientific and
+    budget fields, fresh identities, and one shared recomputed protocol hash.
+    """
+    from dataclasses import asdict, fields, replace
+    from speech_aware_evidence_acquisition.contracts import ExecutionPlan
+    source = copy.deepcopy(plan['execution_plan'])
+    require('owner_allowance' not in source or 'owner_allowance' not in plan,
+            'duplicate owner allowance')
+    old_allowance = plan.get('owner_allowance', source.pop('owner_allowance', None))
+    allowed = {field.name for field in fields(ExecutionPlan)}
+    require(not set(source) - allowed, 'unknown original execution plan fields')
+    original = ExecutionPlan(**source, owner_allowance=old_allowance).validate(source_root=repo)
+    expected = experiment['execution_plan']
+    for key in ('execution_profile', 'split_role', 'planned_model_calls',
+                'planned_gpu_hours', 'planned_speech_audio_seconds'):
+        require(getattr(original, key) == expected[key], 'original budget differs: ' + key)
+    require(original.split_identity_hash == candidate['split_identity_hash'], 'original split differs')
+    generation = replace(original, attempt_id=target['attempt_id'],
+                         protocol_hash=candidate['protocol_hash']).validate(source_root=repo)
+    fit = replace(generation, run_id=target['fit_run_id'], attempt_id=target['fit_attempt_id'],
+                  planned_model_calls=baseline['native_contact_fit']['contact_cap']).validate(source_root=repo)
+    protocol_doc = {
+        'schema': 'saea-successor-protocol-v1', 'cell': candidate['cell'],
+        'experiment': candidate['experiment'], 'run_id': candidate['run_id'],
+        'attempt_id': candidate['attempt_id'], 'fit_run_id': target['fit_run_id'],
+        'fit_attempt_id': target['fit_attempt_id'],
+        'composed_config_hash': candidate['composed_config_hash'],
+        'protocol_hash': candidate['protocol_hash'],
+        'split_identity_hash': candidate['split_identity_hash'],
+        'scientific_baseline_sha256': candidate['scientific_baseline_sha256'],
+        'prepared_phase_supply': copy.deepcopy(supply), 'status': 'held',
+    }
+    protocol_path = 'docs/readiness/' + candidate['cell'] + '/protocol-successor-v1.json'
+    protocol_pin = {'relpath': protocol_path, 'sha256': digest(encode(protocol_doc))}
+    common = {
+        'cell': candidate['cell'], 'experiment': candidate['experiment'],
+        'composed_config_hash': candidate['composed_config_hash'],
+        'expected_session_id': candidate['service_session'],
+        'prepared_phase_supply': copy.deepcopy(supply),
+        'protocol_document': copy.deepcopy(protocol_pin),
+        'status': 'HELD_BEFORE_EXTERNAL_ADMISSION',
+    }
+    generation_doc = {'schema': 'saea-registered-generation-plan-v1', 'plan_kind': 'generation',
+                      **common, 'execution_plan': asdict(generation)}
+    fit_doc = {'schema': 'saea-registered-fit-plan-v1', 'plan_kind': 'fit',
+               **common, 'execution_plan': asdict(fit)}
+    if old_allowance is not None:
+        generation_doc['owner_allowance'] = copy.deepcopy(old_allowance)
+        fit_doc['owner_allowance'] = copy.deepcopy(old_allowance)
+    return generation_doc, fit_doc, protocol_doc
+
+
+def _admission_documents(*, cfg, candidate, output_pins, plan_paths,
+                         terminal_result):
+    admission = cfg.get('admission')
+    require(isinstance(admission, dict) and set(admission) == {
+        'workspace', 'decision_relpath', 'predecessor_decision'},
+        'exact external admission inputs required')
+    workspace = Path(admission['workspace'])
+    roots = [Path(cfg[k]).resolve() for k in ('repo', 'data', 'output')]
+    require(workspace.is_absolute() and not os.path.lexists(workspace)
+            and all(not workspace.resolve().is_relative_to(root)
+                    and not root.is_relative_to(workspace.resolve()) for root in roots),
+            'fresh isolated admission workspace required')
+    decision = admission['decision_relpath']
+    require(isinstance(decision, str) and decision.startswith('coordination/')
+            and not Path(decision).is_absolute() and '..' not in Path(decision).parts,
+            'invalid successor decision path')
+    require(decision != candidate['decision_relpath'], 'successor decision must be fresh')
+    for pin in (admission['predecessor_decision'],):
+        require(isinstance(pin, dict) and set(pin) == {'relpath', 'sha256'}
+                and isinstance(pin['relpath'], str) and HEX.fullmatch(pin['sha256']),
+                'exact predecessor admission pin required')
+    require(admission['predecessor_decision']['relpath'] == candidate['decision_relpath'],
+            'predecessor decision differs from candidate')
+    candidate_pin = output_pins['docs/readiness/' + candidate['cell'] + '/candidate.json']
+    plans = {kind: {'relpath': output_pins[path]['relpath'],
+                    'sha256': output_pins[path]['sha256']}
+             for kind, path in plan_paths.items()}
+    external = {
+        'schema': 'saea-external-successor-admission-v1', 'candidate': candidate['cell'],
+        'candidate_pin': {'relpath': candidate_pin['relpath'], 'sha256': candidate_pin['sha256']},
+        'plans': plans, 'predecessor_decision': admission['predecessor_decision'],
+        'decision_relpath': decision, 'workspace': str(workspace),
+    }
+    operation = {
+        'schema': 'saea-successor-admission-operation-v1',
+        'admission_config': 'docs/readiness/' + candidate['cell'] + '/external-successor-admission.json',
+        'predecessor_registration': candidate['predecessor_registration'],
+        'predecessor_decision': admission['predecessor_decision'],
+        'successor_decision_relpath': decision,
+        'workspace': str(workspace), 'terminal_custody_result': terminal_result,
+        'status': 'HELD_BEFORE_ADMISSION', 'activation_authorized': False,
+    }
+    return external, operation
 
 
 def finalize(cfg, assets, candidate, plan, repo, data, out):
@@ -116,8 +224,14 @@ def finalize(cfg, assets, candidate, plan, repo, data, out):
     registration = logical(terminal['registration_relpath'])
     require(registration not in assets, 'predecessor registration path already exists')
     # This independent gate must establish actual terminal custody; it is not a
-    # count check or an admission decision. Fail closed until implemented.
-    validate_terminal_custody(cfg=cfg, candidate=candidate, plan=plan, data=data)
+    # count check or an admission decision.
+    terminal_result = validate_terminal_custody(cfg=cfg, candidate=candidate, plan=plan, data=data)
+    require(isinstance(terminal_result, dict)
+            and terminal_result.get('schema') == 'saea-checkpoint-terminal-custody-result-v1'
+            and terminal_result.get('activation_authorized') is False
+            and isinstance(terminal_result.get('ancestors'), list)
+            and terminal_result['ancestors'],
+            'terminal custody verifier returned no durable result')
     names = cfg['fragments']
     fragments = {kind: strict_json(assets['configs/' + kind + '/' + name + '.json'])
                  for kind, name in names.items()}
@@ -133,6 +247,21 @@ def finalize(cfg, assets, candidate, plan, repo, data, out):
     files['configs/baseline/' + names['baseline'] + '.json'] = encode(baseline)
     files['configs/experiment/' + names['experiment'] + '.json'] = encode(experiment)
     require(files[cfg['plan']['relpath']] == assets[cfg['plan']['relpath']], 'original plan changed')
+    cell_path = 'docs/readiness/' + successor['cell']
+    protocol_path = cell_path + '/protocol-successor-v1.json'
+    generation_path = cell_path + '/generation-plan-successor-v1.json'
+    fit_path = cell_path + '/fit-plan-successor-v1.json'
+    terminal_path = cell_path + '/terminal-custody-result.json'
+    for name in (protocol_path, generation_path, fit_path, terminal_path):
+        require(name not in files, 'successor output path already exists')
+    generation_doc, fit_doc, protocol_doc = _successor_plan_documents(
+        candidate=successor, plan=plan, baseline=baseline, experiment=experiment,
+        target=cfg['target'], supply=cfg['supply']['new'], repo=repo)
+    protocol_blob = encode(protocol_doc)
+    files[generation_path] = encode(generation_doc)
+    files[fit_path] = encode(fit_doc)
+    files[protocol_path] = protocol_blob
+    files[terminal_path] = encode(terminal_result)
     temp = Path(tempfile.mkdtemp(prefix='.' + out.name + '.', dir=out.parent))
     try:
         os.chmod(temp, 0o700)
@@ -150,21 +279,50 @@ def finalize(cfg, assets, candidate, plan, repo, data, out):
         from registered_workload import validate_workload, assert_execution_binding
         from speech_aware_evidence_acquisition.core.flight.campaign import load_campaign_cells
         from speech_aware_evidence_acquisition.core.flight.factory import build_flight_runtime
-        with asset_environment(temporary_manifest):
+        with asset_environment(temporary_manifest, width=cfg['width'],
+                               profile=successor.get('profile')):
             rows = validate_workload(repo, data, names['experiment'], successor)
-            assert_execution_binding(successor, {'SAEA_ADMITTED_LEVEL': str(cfg['width']),
-                                     'SAEA_DEPLOYMENT_PROFILE': successor['profile']}, repo=repo)
+            assert_execution_binding(successor, repo=repo)
             cell, = load_campaign_cells(repo, names['experiment'])
             with tempfile.TemporaryDirectory(prefix='saea-successor-runtime-') as runtime:
-                build_flight_runtime(repo, data, **names, run_id=cell.run_id, attempt_id=cell.attempt_id,
+                runtime_obj = build_flight_runtime(repo, data, **names, run_id=cell.run_id, attempt_id=cell.attempt_id,
                     runtime_root=Path(runtime), lock_path=Path(terminal['lock']['path']),
                     resume_from=cell.resume_from, checkpoint_compatibility=cell.checkpoint_compatibility)
+                require(getattr(runtime_obj, '_admitted_level', None) == cfg['width'],
+                        'runtime admitted width was not applied')
+                require(getattr(runtime_obj, '_deployment_profile', None) == successor['profile'],
+                        'runtime deployment profile was not applied')
         temporary_manifest.unlink()
+        output_pins = {
+            name: {'relpath': name, 'path': str(out / name), 'sha256': digest(blob)}
+            for name, blob in files.items()
+        }
+        plan_paths = {'generation': generation_path, 'fit': fit_path, 'protocol': protocol_path}
+        external, operation = _admission_documents(
+            cfg=cfg, candidate=successor, output_pins=output_pins,
+            plan_paths=plan_paths,
+            terminal_result={'path': str(out / terminal_path),
+                             'sha256': digest(files[terminal_path]),
+                             'result_schema': terminal_result['schema']})
+        admission_path = cell_path + '/external-successor-admission.json'
+        operation_path = cell_path + '/successor-admission-operation.json'
+        files[admission_path] = encode(external)
+        files[operation_path] = encode(operation)
+        for name in (admission_path, operation_path):
+            require(name not in assets, 'admission output path already exists')
+            path = temp / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            publish_new(path, files[name])
         final_manifest = encode(manifest(out))
         publish_new(temp / 'assets.json', final_manifest)
         publish_new(temp / 'pin-index.json', encode({'schema':'saea-checkpoint-successor-pin-index-v1',
             'assets_manifest': {'path': str(out / 'assets.json'), 'sha256': digest(final_manifest)},
-            'assets': manifest(out)['files'], 'activation_authorized': False}))
+            'assets': manifest(out)['files'],
+            'terminal_custody': {'path': str(out / terminal_path),
+                                 'sha256': digest(files[terminal_path])},
+            'admission_config': {'path': str(out / admission_path),
+                                 'sha256': digest(files[admission_path])},
+            'activation_authorized': False}))
         for directory in sorted((p for p in temp.rglob('*') if p.is_dir()), reverse=True):
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try: os.fsync(fd)
@@ -174,7 +332,11 @@ def finalize(cfg, assets, candidate, plan, repo, data, out):
         finally: os.close(fd)
         _publish_directory(temp, out)
         return {'status':'HELD', 'output':str(out), 'rows': rows, 'activation_authorized':False,
-                'new_model_calls':0, 'new_fit_calls':0}
+                'new_model_calls':0, 'new_fit_calls':0,
+                'terminal_custody': {'path': str(out / terminal_path),
+                                     'sha256': digest(files[terminal_path])},
+                'admission_config': {'path': str(out / admission_path),
+                                     'sha256': digest(files[admission_path])}}
     finally:
         if temp.exists(): shutil.rmtree(temp)
 
@@ -248,7 +410,7 @@ def execute(config_path):
     cfg = strict_json(Path(config_path).read_bytes())
     fields = {'schema', 'mode', 'repo', 'data', 'output', 'assets_manifest', 'candidate',
               'plan', 'fragments', 'target', 'dispatch', 'width', 'supply'}
-    require(isinstance(cfg, dict) and set(cfg) == (fields | ({'terminal'} if cfg.get('mode') == 'finalize' else set())) and
+    require(isinstance(cfg, dict) and set(cfg) == (fields | ({'terminal', 'admission'} if cfg.get('mode') == 'finalize' else set())) and
             cfg['schema'] == 'saea-checkpoint-successor-compiler-v1', 'exact compiler schema required')
     require(cfg['mode'] in ('prepare', 'finalize'), 'invalid compiler mode')
     repo, data, out = (Path(cfg[k]) for k in ('repo', 'data', 'output'))

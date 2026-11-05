@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 import sys
 import types
+import os
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/environment/configured_checkpoint_successor.py'
 spec = importlib.util.spec_from_file_location('checkpoint_successor_compiler', SCRIPT)
@@ -33,7 +34,7 @@ def case(tmp_path):
                  'dataset':{'relpath':'configs/dataset/data.json'}, 'run_id':'RUN',
                  'attempt_id':'generation-v1', 'fit_run_id':'FIT', 'fit_attempt_id':'fit-v1',
                  'protocol_hash':'protocol', 'composed_config_hash':'config'}
-    cp = asset('docs/readiness/candidate.json', candidate)
+    cp = asset('docs/readiness/exp/candidate.json', candidate)
     plan = asset('docs/readiness/generation-plan-registered-v1.json', {
         'execution_plan':{'run_id':'RUN', 'attempt_id':'generation-v1', 'protocol_hash':'protocol'},
         'composed_config_hash':'config'})
@@ -95,22 +96,50 @@ def finalize_case(case):
     cfg['mode'] = 'finalize'
     cfg['terminal'] = {'evidence': [evidence], 'lock': evidence, 'resume_from': {},
                        'bridge': {}, 'registration_relpath': 'docs/readiness/previous.json'}
+    cfg['admission'] = {'workspace': str(tmp/'workspace'),
+                        'decision_relpath': 'coordination/exp/new.json',
+                        'predecessor_decision': {'relpath': 'coordination/exp/old.json', 'sha256': 'f'*64}}
     return cfg, run, tmp
 
 
-def test_terminal_rejection_propagates(case):
+def test_terminal_rejection_propagates(case, monkeypatch):
     cfg, run, tmp = finalize_case(case)
-    with pytest.raises(ValueError, match='terminal custody verifier'):
+    def reject(**kwargs):
+        raise ValueError('unresolved custody')
+    monkeypatch.setattr(compiler, 'validate_terminal_custody', reject)
+    with pytest.raises(ValueError, match='unresolved custody'):
+        run()
+    assert not (tmp/'output').exists()
+
+
+def test_terminal_result_required(case, monkeypatch):
+    cfg, run, tmp = finalize_case(case)
+    monkeypatch.setattr(compiler, 'validate_terminal_custody', lambda **kw: None)
+    with pytest.raises(ValueError, match='no durable result'):
         run()
     assert not (tmp/'output').exists()
 
 
 def test_finalize_publication_and_failure_cleanup(case, monkeypatch):
     cfg, run, tmp = finalize_case(case)
-    monkeypatch.setattr(compiler, 'validate_terminal_custody', lambda **kw: None)
+    terminal = {'schema': 'saea-checkpoint-terminal-custody-result-v1',
+                'ancestors': [{'attempt_id': 'generation-v1'}], 'activation_authorized': False}
+    monkeypatch.setattr(compiler, 'validate_terminal_custody', lambda **kw: terminal)
+    from speech_aware_evidence_acquisition.contracts import ExecutionPlan
+    from dataclasses import asdict
+    generation = ExecutionPlan(run_id='RUN', attempt_id='generation-v2',
+        execution_profile='bounded-discovery-probe', carrier_lock_key='slurp', split_role='discovery',
+        split_identity_hash='a'*64, planned_model_calls=6, planned_gpu_hours=1,
+        planned_speech_audio_seconds=12, protocol_hash='b'*64)
+    generation_doc = {'execution_plan': asdict(generation), 'protocol_document': {}}
+    fit_doc = {'execution_plan': asdict(generation), 'protocol_document': {}}
+    monkeypatch.setattr(compiler, '_successor_plan_documents', lambda **kw:
+                        (generation_doc, fit_doc, {'schema': 'fixture'}))
     def derive(**kwargs):
         return ({'new': 'baseline'}, {'new': 'experiment'},
-                {**kwargs['original'], 'attempt_id': 'generation-v2', 'profile': 'profile'})
+                {**kwargs['original'], 'attempt_id': 'generation-v2', 'profile': 'profile',
+                 'cell': 'exp', 'decision_relpath': 'coordination/exp/old.json',
+                 'split_identity_hash': 'a'*64, 'predecessor_registration': {'relpath': 'docs/readiness/previous.json', 'sha256': 'a'*64}})
     monkeypatch.setattr(compiler, 'build_successor_documents', derive)
     calls = []
     module = types.ModuleType('registered_workload')
@@ -133,12 +162,22 @@ def test_finalize_publication_and_failure_cleanup(case, monkeypatch):
         run()
     assert not (tmp/'output').exists()
     assert not list(tmp.glob('.output.*'))
-    monkeypatch.setattr(factory, 'build_flight_runtime', lambda *a, **kw: calls.append('runtime'))
+    def runtime(*a, **kw):
+        assert os.environ['SAEA_ADMITTED_LEVEL'] == '32'
+        assert os.environ['SAEA_DEPLOYMENT_PROFILE'] == 'profile'
+        calls.append('runtime')
+        return types.SimpleNamespace(_admitted_level=32, _deployment_profile='profile',
+            _composed=types.SimpleNamespace(values={}), _build_execution_plan=lambda *a: generation)
+    monkeypatch.setattr(factory, 'build_flight_runtime', runtime)
     assert run()['status'] == 'HELD'
     manifest = json.loads((tmp/'output/assets.json').read_bytes())
     assert all(Path(pin['path']).is_file() for pin in manifest['files'].values())
     assert (tmp/'output'/cfg['plan']['relpath']).read_bytes() == (tmp/'assets'/cfg['plan']['relpath']).read_bytes()
     assert calls == ['validate', 'binding', 'validate', 'binding', 'runtime']
+    index = json.loads((tmp/'output/pin-index.json').read_bytes())
+    assert json.loads(Path(index['terminal_custody']['path']).read_bytes()) == terminal
+    admission = json.loads(Path(index['admission_config']['path']).read_bytes())
+    assert all(set(pin) == {'relpath', 'sha256'} for pin in admission['plans'].values())
 
 
 def test_derive_real_campaign_and_identity(tmp_path):
