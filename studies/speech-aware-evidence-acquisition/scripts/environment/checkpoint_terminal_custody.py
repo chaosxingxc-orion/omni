@@ -356,6 +356,8 @@ def inspect_natural_drain(*, observation, attempt, plan_sha256, attempt_sha256,
             or not isinstance(doc.get('quiescence'), dict)):
         raise ValueError('natural drain evidence identity differs')
     quiet = doc['quiescence']
+    if not isinstance(quiet.get('queues'), dict) or not quiet['queues']:
+        raise ValueError('natural drain quiet queues missing')
     if ports is not None and set(quiet.get('queues', {})) != {str(p) for p in ports}:
         raise ValueError('natural drain quiet endpoints differ from deployment')
     if quiet.get('established_connections') != []:
@@ -364,7 +366,7 @@ def inspect_natural_drain(*, observation, attempt, plan_sha256, attempt_sha256,
     if type(observed_at) not in (int, float) or not math.isfinite(observed_at) or observed_at <= 0:
         raise ValueError('natural drain quiet observation is invalid')
     for metrics in quiet.get('queues', {}).values():
-        if (set(metrics) != {'vllm:num_requests_running', 'vllm:num_requests_waiting'}
+        if (not isinstance(metrics, dict) or set(metrics) != {'vllm:num_requests_running', 'vllm:num_requests_waiting'}
                 or any(type(v) not in (int, float) or not math.isfinite(v) or v != 0
                        for v in metrics.values())):
             raise ValueError('natural drain serving queue is active or unknown')
@@ -533,11 +535,14 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
             lease = inspect_settlement(reconciliation=a['reconciliation'], lease=a['lease'], attempt=attempt,
                                        observed=observed['observed_requests'])
         else:
-            raise ValueError('natural drain producer process provenance is not independently authenticated')
             observation = json.loads(evidence_blob(a['reconciliation']))
             producer = json.loads(evidence_blob(a['producer_identity']))
             if (observation.get('producer_identity_sha256') != a['producer_identity']['sha256']
-                    or producer.get('schema') != 'saea-natural-producer-pin-v1'
+                    or producer.get('schema') != 'saea-producer-process-observation-v1'
+                    or producer.get('run_id') != source.run_id or producer.get('attempt_id') != aid
+                    or type(producer.get('observed_before_exit')) not in (int, float)
+                    or not math.isfinite(producer['observed_before_exit']) or producer['observed_before_exit'] <= 0
+                    or observation.get('captured_at', 0) < producer['observed_before_exit']
                     or producer.get('plan') != a['plan']
                     or producer.get('container_id') != observation.get('container', {}).get('id')
                     or producer.get('producer_pid') != observation.get('producer_pid')
@@ -547,6 +552,28 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
                     or producer.get('session_id') != observation.get('session_id')
                     or producer.get('session', {}).get('sha256') != observation.get('session_sha256')):
                 raise ValueError('natural drain producer pin differs')
+            live_launch = json.loads(evidence_blob(producer['launch_config']))
+            live_intent = json.loads(evidence_blob(producer['launch_intent']))
+            live_result = json.loads(evidence_blob(producer['launch_result']))
+            evidence_blob(producer['runtime_receipt'])
+            config = json.loads(evidence_blob(producer['config']))
+            logical_locks = str(Path(live_launch['argv'][live_launch['argv'].index('--data') + 1])/'locks')
+            if (config.get('schema') != 'saea-producer-observation-config-v1'
+                    or any(config.get(k) != producer.get(k) for k in
+                           ('plan','runtime_receipt','session','launch_config','launch_intent','launch_result','session_id'))
+                    or live_intent.get('config_sha256') != hashlib.sha256(json.dumps(live_launch, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+                    or live_result.get('returncode') != 0
+                    or live_result.get('stdout', '').strip() != producer['container_id']
+                    or producer.get('process_cmdline') != live_launch.get('argv')
+                    or producer.get('lease_identity') != {'run_id':source.run_id,'attempt_id':aid,
+                        'pid':producer['producer_pid'],'session_id':producer['session_id']}
+                    or not re.fullmatch('[0-9a-f]{64}', str(producer.get('lease_sha256', '')))
+                    or live_launch.get('generation_lease', {}).get('lock_directory') != producer.get('lock_directory')
+                    or not any(m.get('source') == producer['lock_directory'] and m.get('target') == logical_locks
+                               and m.get('readonly') is False for m in live_launch['mounts'])
+                    or live_launch.get('environment', {}).get('SAEA_OBSERVABILITY_RUN_ID') != source.run_id
+                    or live_launch.get('environment', {}).get('SAEA_OBSERVABILITY_ATTEMPT_ID') != aid):
+                raise ValueError('natural drain live producer evidence differs')
             session_doc = json.loads(evidence_blob(producer['session']))
             if (session_doc.get('session_id') != producer['session_id']
                     or session_doc.get('identity', {}).get('runtime_receipt_sha256') != observation.get('runtime_receipt_sha256')):
@@ -656,6 +683,18 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
                             or request.get('payload_sha256') != contact['intent']['request_sha256']
                             or responses[rid].get('response_sha256') != contact['response']['response_sha256']):
                         raise ValueError('checkpoint trace differs from observed journal')
+                    try:
+                        parsed = json.loads(contact['response_bytes'].decode('utf-8'))
+                        text = parsed['text']
+                        usage = {str(k): int(v) for k, v in dict(parsed.get('usage', {})).items()}
+                        if not isinstance(text, str):
+                            raise ValueError('response text is not a string')
+                    except (KeyError, TypeError, ValueError, UnicodeError) as error:
+                        raise ValueError('checkpoint journal response is malformed') from error
+                    if (responses[rid].get('text') != text
+                            or responses[rid].get('response_text_sha256') != hashlib.sha256(text.encode('utf-8')).hexdigest()
+                            or responses[rid].get('usage') != usage):
+                        raise ValueError('checkpoint response text or usage differs from journal')
         results.append({'generation': observed, 'fit':fit, 'checkpoint_sha256':doc.sha256,
                         'checkpoint_complete_rows':doc.complete_rows, 'lease_session_id':lease.get('session_id')})
     validate_ancestry(graph, candidate['attempt_id'])
