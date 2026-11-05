@@ -538,7 +538,26 @@ def test_full_terminal_fixture(tmp_path):
         {'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id}, plan_doc)
     package.build(natural_package)
     assert json.loads((Path(natural_package['output'])/'validation.json').read_bytes())['ancestors'][0]['lease_session_id'] == 'session'
+    # This custody fixture deliberately has only identity fields in its compiler
+    # template. Exercise the unmodified compiler to document that boundary.
+    import configured_checkpoint_successor as compiler
+    with pytest.raises(ValueError, match='exact compiler schema required'):
+        compiler.execute(Path(natural_package['output'])/'compiler-finalize.json')
     package.build(natural_package)
+    original_fsync = package.fsync_dir
+    synced = []
+    def check_parent(path):
+        synced.append(path)
+        if path == Path(natural_package['output']).parent:
+            raise OSError('parent fsync failure')
+        return original_fsync(path)
+    try:
+        package.fsync_dir = check_parent
+        with pytest.raises(OSError, match='parent fsync failure'):
+            package.build(natural_package)
+        assert Path(natural_package['output']).parent in synced
+    finally:
+        package.fsync_dir = original_fsync
 
 
     put(index,{'schema':'saea-checkpoint-terminal-custody-v1','ancestors':[ancestor],'inventory':inventory})

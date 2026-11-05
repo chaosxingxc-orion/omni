@@ -12,7 +12,15 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
+
+# This script may be mounted alone outside the release tree.  Its sibling
+# helper and the package implementation belong to the immutable image.
+_release_study = Path('/opt/saea-release/studies/speech-aware-evidence-acquisition')
+for _path in (_release_study / 'src', _release_study / 'scripts' / 'environment'):
+    if _path.is_dir() and str(_path) not in sys.path:
+        sys.path.append(str(_path))
 
 from checkpoint_terminal_custody import _pinned, inventory_snapshot, validate_terminal_custody
 from speech_aware_evidence_acquisition.contracts import ExecutionPlan
@@ -86,6 +94,95 @@ def publish(src, dst):
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), str(dst))
     fsync_dir(dst.parent)
+
+
+def prepare(config):
+    """Resolve a pinned source manifest and native bridge into held templates."""
+    keys = {'schema', 'source_manifest', 'source_paths', 'bridge', 'bridge_paths',
+            'compiler', 'admission', 'predecessor_decision_file', 'lock', 'output', 'package_output'}
+    if set(config) != keys or config['schema'] != 'saea-terminal-package-prepare-v1':
+        raise ValueError('invalid prepare configuration')
+    manifest = strict(_pinned(config['source_manifest']))
+    bridge = strict(_pinned(config['bridge']))
+    compiler = strict(_pinned(config['compiler']))
+    if manifest.get('schema') != 'saea-experiment-assets-v1' or set(manifest) != {'schema', 'files'}:
+        raise ValueError('invalid source manifest')
+    if set(config['source_paths']) != set(manifest['files']):
+        raise ValueError('source mapping must cover exactly every asset')
+    for name, old in manifest['files'].items():
+        new = config['source_paths'][name]
+        _pinned(new)
+        if old['sha256'] != new['sha256']:
+            raise ValueError('source asset pin differs: ' + name)
+        manifest['files'][name] = copy.deepcopy(new)
+    evidence = bridge['evidence']
+    names = set(evidence) - {'startup_data_root'}
+    if set(config['bridge_paths']) != names:
+        raise ValueError('bridge mapping must cover exactly every evidence pin')
+    for name in names:
+        new = config['bridge_paths'][name]
+        _pinned(new)
+        if new['sha256'] != evidence[name]['sha256']:
+            raise ValueError('bridge evidence pin differs: ' + name)
+        evidence[name] = copy.deepcopy(new)
+    _pinned(config['lock'])
+    _pinned(config['predecessor_decision_file'])
+    if config['admission']['predecessor_decision']['sha256'] != config['predecessor_decision_file']['sha256']:
+        raise ValueError('predecessor decision pin differs')
+    if bridge['predecessor_fragments'] != compiler['fragments']:
+        raise ValueError('bridge and compiler fragments differ')
+    bridge['successor_attempt_id'] = compiler['target']['attempt_id']
+    out = Path(config['output'])
+    if not out.is_absolute() or not out.parent.is_dir() or out.parent.resolve() != out.parent or os.path.lexists(out):
+        raise ValueError('fresh absolute output with existing real parent required')
+    stage = Path(tempfile.mkdtemp(prefix='.' + out.name + '.', dir=out.parent))
+    try:
+        assets_bytes, bridge_bytes = encode(manifest), encode(bridge)
+        write(stage / 'source-manifest.json', assets_bytes)
+        write(stage / 'bridge.json', bridge_bytes)
+        compiler['assets_manifest'] = {'path': str(out / 'source-manifest.json'), 'sha256': hashlib.sha256(assets_bytes).hexdigest()}
+        compiler['admission'] = copy.deepcopy(config['admission'])
+        compiler['terminal'] = None
+        for name in ('candidate', 'plan'):
+            item = compiler[name]
+            if manifest['files'][item['relpath']]['sha256'] != item['sha256']:
+                raise ValueError(name + ' mismatch')
+        compiler_bytes = encode(compiler)
+        write(stage / 'compiler-template.json', compiler_bytes)
+        candidate = manifest['files'][compiler['candidate']['relpath']]
+        plan = manifest['files'][compiler['plan']['relpath']]
+        package = {'schema': 'saea-terminal-custody-package-config-v1', 'repo': compiler['repo'],
+                   'data': compiler['data'], 'candidate': candidate, 'plan': plan, 'target': compiler['target'],
+                   'resume_from': None, 'bridge': {'path': str(out / 'bridge.json'), 'sha256': hashlib.sha256(bridge_bytes).hexdigest()},
+                   'ancestors': None, 'evidence': None, 'output': config['package_output'],
+                   'compiler': {'template': {'path': str(out / 'compiler-template.json'), 'sha256': hashlib.sha256(compiler_bytes).hexdigest()},
+                                'registration_relpath': config['admission']['registration_relpath'], 'lock': config['lock']}}
+        # registration_relpath belongs to the package, not native admission.
+        del compiler['admission']['registration_relpath']
+        compiler_bytes = encode(compiler)
+        (stage / 'compiler-template.json').unlink()
+        write(stage / 'compiler-template.json', compiler_bytes)
+        package['compiler']['template']['sha256'] = hashlib.sha256(compiler_bytes).hexdigest()
+        write(stage / 'package-held.json', encode({'status': 'HELD_TERMINAL', 'config': package,
+              'required_terminal_fields': ['resume_from', 'ancestors', 'evidence'], 'activation_authorized': False}))
+        fsync_dir(stage)
+        publish(stage, out)
+        return {'output': str(out), 'held': pin(out / 'package-held.json')}
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+
+
+def complete(config):
+    if set(config) != {'schema', 'held', 'resume_from', 'ancestors', 'evidence'} or config['schema'] != 'saea-terminal-package-complete-v1':
+        raise ValueError('invalid terminal completion configuration')
+    held = strict(_pinned(config['held']))
+    if held.get('status') != 'HELD_TERMINAL' or held.get('activation_authorized') is not False:
+        raise ValueError('invalid held template')
+    package = held['config']
+    for name in ('resume_from', 'ancestors', 'evidence'):
+        package[name] = config[name]
+    return build(package)
 
 
 def build(config):
@@ -168,6 +265,7 @@ def build(config):
             actual = {p.name: p.read_bytes() for p in output.iterdir() if p.is_file() and not p.is_symlink()}
             if len(list(output.iterdir())) != len(actual) or actual != expected:
                 raise ValueError('conflicting existing package')
+            fsync_dir(output.parent)
         return {'output': str(output), 'terminal': pin(output / 'terminal.json'),
                 'compiler': pin(output / 'compiler-finalize.json')}
     finally:
@@ -179,7 +277,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True)
     args = parser.parse_args()
-    print(json.dumps(build(strict(Path(args.config).read_bytes())), sort_keys=True))
+    config = strict(Path(args.config).read_bytes())
+    action = {'saea-terminal-package-prepare-v1': prepare,
+              'saea-terminal-package-complete-v1': complete}.get(config.get('schema'), build)
+    print(json.dumps(action(config), sort_keys=True))
 
 
 if __name__ == '__main__':
