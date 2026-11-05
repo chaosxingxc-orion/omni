@@ -437,6 +437,149 @@ def test_full_terminal_fixture(tmp_path):
     with pytest.raises(ValueError, match='inventory'):
         validate_terminal_custody(cfg=cfg,candidate={'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id},plan=plan_doc,data=data)
 
+    # A genuine two-hop recovery: older row retained, newer attempt flies only
+    # the other sample. Each durable AttemptStore contains only its own spend.
+    journal._path('request','response').write_bytes(response_blob)
+    from speech_aware_evidence_acquisition.core.attempts import AttemptStore
+    from speech_aware_evidence_acquisition.core.flight.resume import read_checkpoint_predecessor, MergedPredecessors, ResumeRecoveryError
+    store = AttemptStore(data/'attempts')
+    for path in (attempt_path,): path.unlink()
+    old_handle = store.open_attempt(source_plan.run_id, source_plan.attempt_id,
+        carrier_lock_key=source_plan.carrier_lock_key, reserved_calls=2, reserved_audio_seconds=250)
+    old_handle.record_usage(calls=1, audio_seconds=100); old_handle.mark_aborted('fixture interruption')
+    old_attempt = json.loads(attempt_path.read_bytes())
+    # Keep first contact in the old attempt, and retain a successful FIT-only
+    # second contact: its paid tokenizer endpoint was reached before generation.
+    journal._path('request2','intent').unlink()
+    journal._path('request2','response').unlink(missing_ok=True)
+    checkpoint.unlink()
+    old_writer = RowCheckpointWriter(checkpoint.parent,source_plan.run_id,source_plan.attempt_id,identity=header)
+    def native_trace(p):
+        rid = p['request_id']
+        return [json.dumps({'channel':'MODEL_REQUEST','record_id':rid+'/request',
+                           'payload':{'payload':p,'payload_sha256':digest(canonical(p))}}),
+                json.dumps({'channel':'MODEL_RESPONSE','record_id':rid+'/response','payload':dict(response_trace)})]
+    old_writer.append_row(sample_id=sample,complete=True,
+        output_rows=[{'sample_id':sample,'request_id':'request','text':'fixture response'}],trace_lines=native_trace(payload))
+    old_writer.close()
+    first_decl = {'attempt_id':source_plan.attempt_id,'checkpoint_sha256':digest(checkpoint.read_bytes())}
+    ancestor['checkpoint'] = pin(checkpoint)
+    put(reconciliation, {'container':'id','state':{'Running':False,'Status':'exited','Pid':0},
+        'attempt':old_attempt,'observed_requests':['request'],
+        'quiescence':{'queues':{str(port):{'vllm:num_requests_running':0,'vllm:num_requests_waiting':0} for port in (8200,8201)},
+                      'established_connections':[],'observed_at':1.0},
+        'lease_sha256':digest(lock_path.read_bytes()),'no_model_calls':True})
+    ancestor['reconciliation'] = pin(reconciliation)
+
+    middle_id = 'attempt-0002'
+    exp2 = copy.deepcopy(exp)
+    exp2['cells'][0]['attempt_id'] = middle_id
+    exp2['cells'][0]['resume_from'] = first_decl
+    base2 = copy.deepcopy(base)
+    base2['native_contact_fit'].update(run_id='SAEA-FIT-UNIT-TEST-SECOND',attempt_id='fit-v2')
+    put(study/'configs/experiment/e.json',exp2); put(study/'configs/baseline/b.json',base2)
+    for args in (['add','.'], ['-c','user.name=Test','-c','user.email=test@localhost','commit','-qm','middle']):
+        subprocess.run(['git',*args],cwd=repo,check=True,capture_output=True)
+    commit2 = git('rev-parse','HEAD').decode().strip()
+    obj2=tmp_path/'commit2'; obj2.write_bytes(git('cat-file','commit',commit2))
+    listing2=tmp_path/'listing2'; listing2.write_bytes(git('ls-tree','-r','--full-tree',commit2))
+    archive2=tmp_path/'archive2.tar'; archive2.write_bytes(git('archive',commit2))
+    docs2 = {**docs,'experiment':exp2,'baseline':base2}
+    normalized2 = {k:collapse_data_root(v,str(world.materialization_root)) for k,v in docs2.items()}
+    composed2 = _compose_fragments(names,normalized2,str(world.materialization_root))
+    middle_plan = replace(source_plan,attempt_id=middle_id,protocol_hash=protocol_hash(composed2.config_hash,arm,split))
+    middle_header = {'config_hash':composed2.config_hash,'protocol_hash':middle_plan.protocol_hash,
+        'split_identity_hash':split,'implementation':header['implementation']}
+    middle_payload = copy.deepcopy(payload2); middle_payload['request_id']='middle-request'
+    middle_journal = ContactJournal(data,middle_plan,arm)
+    middle_journal.intent(middle_payload)
+    middle_journal.response('middle-request',digest(canonical(middle_payload)),response_bytes,0.1)
+    middle_handle = store.open_attempt(middle_plan.run_id,middle_id,carrier_lock_key=middle_plan.carrier_lock_key,
+                                       reserved_calls=2,reserved_audio_seconds=250)
+    middle_handle.record_usage(calls=1,audio_seconds=100); middle_handle.mark_aborted('fixture interruption')
+    middle_attempt_path = data/'attempts'/middle_plan.run_id/(middle_id+'.json')
+    middle_attempt = json.loads(middle_attempt_path.read_bytes())
+    middle_writer = RowCheckpointWriter(data/'runs'/middle_plan.run_id/middle_id,middle_plan.run_id,middle_id,identity=middle_header)
+    middle_writer.append_row(sample_id=sample2,complete=True,
+        output_rows=[{'sample_id':sample2,'request_id':'middle-request','text':'fixture response'}],trace_lines=native_trace(middle_payload))
+    middle_writer.close(); middle_cp = middle_writer.path
+    middle_decl = {'attempt_id':middle_id,'checkpoint_sha256':digest(middle_cp.read_bytes())}
+    middle_plan_doc = {'execution_plan':asdict(middle_plan),'composed_config_hash':composed2.config_hash}
+    middle_plan_path = tmp_path/'middle-plan.json'; put(middle_plan_path,middle_plan_doc)
+    middle_fit_plan = replace(middle_plan,run_id=base2['native_contact_fit']['run_id'],attempt_id='fit-v2',planned_model_calls=6)
+    middle_fit_root = data/'prepared'/middle_fit_plan.run_id/middle_fit_plan.attempt_id; middle_fit_root.mkdir(parents=True)
+    middle_boundary = boundary_identity((middle_payload,))
+    middle_inputs = artifact_inputs(config=composed2.values,split_identity_hash=split,sources={'boundary_sha256':middle_boundary,
+        'required_identity':session,'runtime_receipt':world.receipt(),'implementation':impl})
+    middle_native = {**native2,'raw_speech_query':middle_payload['raw_speech_query']}
+    middle_artifact = middle_fit_root/(key2+'.request-fit.json')
+    middle_output = {**output2,'boundary_sha256':middle_boundary,'cumulative_contacts':1}
+    middle_artifact.write_bytes(_artifact_bytes(kind='request-fit',inputs={**middle_inputs,'native_contact':middle_native,
+        'fit_plan':asdict(middle_fit_plan)},output=middle_output,contact_class='tokenizer'))
+    middle_endpoint = Path(str(middle_artifact)+'.contacts.jsonl')
+    put(middle_endpoint,canonical({'sample_id':sample2,'agent_contact_id':contact2,'contact_identity_sha256':key2,'contact':1,
+        'method':'POST','route':'/tokenize','run_id':middle_fit_plan.run_id,'attempt_id':middle_fit_plan.attempt_id,
+        'generation_run_id':middle_plan.run_id,'session_id':'session'})+b'\n')
+    NativeFitJournal(data,middle_plan,arm).record(middle_payload,middle_inputs,{'path':str(middle_artifact),
+        'sha256':digest(middle_artifact.read_bytes()),'sample_id':sample2,'agent_contact_id':contact2,
+        'contact_identity_sha256':key2,'contact_class':'tokenizer'},42,session)
+    middle_custody = next(middle_journal.root.glob('*.fit.json'))
+    middle_custody_doc = json.loads(middle_custody.read_bytes())
+    middle_custody_doc['receipt']['path'] = str(world.materialization_root/'prepared'/middle_fit_plan.run_id/middle_fit_plan.attempt_id/middle_artifact.name)
+    put(middle_custody,middle_custody_doc)
+    middle_lock = tmp_path/'middle-lock.json'; put(middle_lock,{'run_id':middle_plan.run_id,'attempt_id':middle_id,'pid':11,'session_id':'session'})
+    middle_rec = tmp_path/'middle-rec.json'; put(middle_rec,{'container':'id2','state':{'Running':False,'Status':'exited','Pid':0},
+        'attempt':middle_attempt,'observed_requests':['middle-request'],
+        'quiescence':{'queues':{str(port):{'vllm:num_requests_running':0,'vllm:num_requests_waiting':0} for port in (8200,8201)},
+                      'established_connections':[],'observed_at':1.0},
+        'lease_sha256':digest(middle_lock.read_bytes()),'no_model_calls':True})
+    bridge2 = copy.deepcopy(bridge); bridge2['predecessor_commit']=commit2
+    bridge2['evidence'].update(commit_object=pin(obj2),tree_listing=pin(listing2),source_archive=pin(archive2))
+    middle_ancestor = {'attempt_id':middle_id,'plan':pin(middle_plan_path),'checkpoint':pin(middle_cp),'generation_root':str(data),
+        'prepared_root':str(middle_fit_root),'logical_prepared_root':str(world.materialization_root/'prepared'/middle_fit_plan.run_id/middle_fit_plan.attempt_id),
+        'roster':pin(roster_path),'bridge_key':middle_id,'reconciliation':pin(middle_rec),'lease':pin(middle_lock)}
+    all_roots = [journal.root,attempt_path.parent,checkpoint.parent,fit_root,middle_journal.root,middle_cp.parent,middle_fit_root]
+    multi_inventory = [{'root':str(root),'files':{p.relative_to(root).as_posix():digest(p.read_bytes())
+                        for p in root.rglob('*') if p.is_file()}} for root in all_roots]
+    multi_index = tmp_path/'multi-index.json'
+    put(multi_index,{'schema':'saea-checkpoint-terminal-custody-v1','ancestors':[ancestor,middle_ancestor],'inventory':multi_inventory})
+    multi_cfg = {'repo':str(source),'target':{'attempt_id':'next'},'terminal':{'resume_from':[first_decl,middle_decl],
+        'bridge':{'schema':'saea-checkpoint-compatibility-v2','successor_attempt_id':'next',
+                  'bridges':{source_plan.attempt_id:bridge,middle_id:bridge2}},
+        'evidence':[pin(multi_index),pin(plan_path),pin(checkpoint),pin(roster_path),pin(reconciliation),pin(lock_path),
+                    pin(receipt_path),pin(middle_plan_path),pin(middle_cp),pin(middle_rec),pin(middle_lock)]}}
+    multi_candidate = {'run_id':middle_plan.run_id,'attempt_id':middle_id}
+    def multi_audit():
+        return validate_terminal_custody(cfg=multi_cfg,candidate=multi_candidate,plan=middle_plan_doc,data=data)
+    multi = multi_audit()
+    assert [x['generation']['actual']['calls'] for x in multi['ancestors']] == [1,1]
+    assert multi['generation_calls'] == 2 and multi['generation_audio_seconds'] == 200
+    assert multi['same_run_accumulated']['calls'] == 2 and multi['same_run_accumulated']['audio_seconds'] == 200
+    assert [x['fit']['endpoint_calls'] for x in multi['ancestors']] == [2,1]
+    assert multi['fit_endpoint_calls'] == 3
+    assert all(x['status'] == 'success_recoverable' for x in multi['ancestors'][0]['fit']['contacts'])
+    assert {x['sample_id'] for x in multi['ancestors'][0]['fit']['contacts']} == {sample,sample2}
+    assert multi['ancestors'][0]['generation']['observed_requests'] == ['request']
+    predecessors = []
+    for p, cp in ((source_plan,checkpoint),(middle_plan,middle_cp)):
+        predecessors.append(read_checkpoint_predecessor(run_id=p.run_id,attempt_id=p.attempt_id,attempt_dir=cp.parent,
+            expected_checkpoint_sha256=digest(cp.read_bytes()),materialize_dir=tmp_path/'materialized'/p.attempt_id,
+            protocol_hash=p.protocol_hash,split_identity_hash=split,implementation=header['implementation']))
+    merged = MergedPredecessors(tuple(predecessors))
+    assert merged.complete_sample_ids == (sample,sample2)
+    assert merged.origin(sample).attempt_id == source_plan.attempt_id and merged.origin(sample2).attempt_id == middle_id
+    with pytest.raises(ResumeRecoveryError, match='COMPLETE in two predecessor'):
+        MergedPredecessors((predecessors[0], predecessors[0]))
+    # Re-sealed semantic fault: keep inventory current while introducing an
+    # unknown middle response; rejection must come from the journal join.
+    middle_journal._path('middle-request','response').unlink()
+    for item in multi_inventory:
+        root=Path(item['root']); item['files']={p.relative_to(root).as_posix():digest(p.read_bytes()) for p in root.rglob('*') if p.is_file()}
+    put(multi_index,{'schema':'saea-checkpoint-terminal-custody-v1','ancestors':[ancestor,middle_ancestor],'inventory':multi_inventory})
+    multi_cfg['terminal']['evidence'][0]=pin(multi_index)
+    with pytest.raises(ValueError,match='unknown'):
+        multi_audit()
+
 
 def test_capture_binds_launcher_and_guard(tmp_path, monkeypatch):
     from dataclasses import asdict
