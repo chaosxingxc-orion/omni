@@ -49,6 +49,20 @@ def encode(value):
     return (json.dumps(value, sort_keys=True, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode()
 
 
+def strict_json(blob):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            require(key not in result, 'duplicate JSON key: ' + key)
+            result[key] = value
+        return result
+
+    def constant(value):
+        raise ValueError('non-finite JSON number: ' + value)
+
+    return json.loads(blob, object_pairs_hook=pairs, parse_constant=constant)
+
+
 def logical(value):
     require(isinstance(value, str) and value.startswith(('configs/', 'docs/')) and
             not Path(value).is_absolute() and '..' not in Path(value).parts and
@@ -138,7 +152,7 @@ def build_successor_documents(*, original, plan, fragments, target, dispatch, wi
 
 
 def execute(config_path):
-    cfg = json.loads(Path(config_path).read_bytes())
+    cfg = strict_json(Path(config_path).read_bytes())
     fields = {'schema', 'mode', 'repo', 'data', 'output', 'assets_manifest', 'candidate',
               'plan', 'fragments', 'target', 'dispatch', 'width', 'supply'}
     require(isinstance(cfg, dict) and set(cfg) == fields and
@@ -160,7 +174,7 @@ def execute(config_path):
     require(type(cfg['width']) is int and 1 <= cfg['width'] <= 128, 'bounded width required')
     from speech_aware_evidence_acquisition.rails.dispatch_slot_fill import parse_dispatch_slot_fill
     parse_dispatch_slot_fill({'dispatch': cfg['dispatch']})
-    manifest = json.loads(read_pin(cfg['assets_manifest']))
+    manifest = strict_json(read_pin(cfg['assets_manifest']))
     require(isinstance(manifest, dict) and set(manifest) == {'schema', 'files'} and
             manifest['schema'] == 'saea-experiment-assets-v1' and isinstance(manifest['files'], dict), 'invalid assets manifest')
     assets = {}
@@ -171,7 +185,7 @@ def execute(config_path):
         require(isinstance(item, dict) and set(item) == {'relpath', 'sha256'}, 'logical source pin required')
         name = logical(item['relpath'])
         require(name in assets and digest(assets[name]) == item['sha256'], 'original source asset differs')
-        return json.loads(assets[name])
+        return strict_json(assets[name])
     candidate, plan = original(cfg['candidate']), original(cfg['plan'])
     for kind, name in fragments.items():
         require('configs/' + kind + '/' + name + '.json' in assets, 'fragment absent from pinned assets')
@@ -193,15 +207,15 @@ def execute(config_path):
         path = (data / pin['relpath']).resolve()
         require(path.is_relative_to(data.resolve()) and path.is_file() and
                 digest(path.read_bytes()) == pin['sha256'], 'supply pin differs')
-    require(json.loads((data / supply['old']['relpath']).read_bytes())['output'] ==
-            json.loads((data / supply['new']['relpath']).read_bytes())['output'], 'supply output differs')
-    base = json.loads(assets['configs/baseline/' + fragments['baseline'] + '.json'])
+    require(strict_json((data / supply['old']['relpath']).read_bytes())['output'] ==
+            strict_json((data / supply['new']['relpath']).read_bytes())['output'], 'supply output differs')
+    base = strict_json(assets['configs/baseline/' + fragments['baseline'] + '.json'])
     require(base['prepared_phase_supply'] == supply['old'], 'registered supply differs')
     temp = Path(tempfile.mkdtemp(prefix='.' + out.name + '.', dir=out.parent))
     try:
         os.chmod(temp, 0o700)
         pins = {}
-        for name in (cfg['candidate']['relpath'], cfg['plan']['relpath']):
+        for name in sorted(assets):
             path = temp / name
             path.parent.mkdir(parents=True, exist_ok=True)
             publish_new(path, assets[name])
@@ -211,7 +225,7 @@ def execute(config_path):
                     'source review pins', 'generation and FIT contact custody'], 'activation_authorized': False}
         publish_new(temp / 'held-template.json', encode(template))
         publish_new(temp / 'pin-index.json', encode({'schema':'saea-checkpoint-successor-pin-index-v1',
-                    'source_manifest': cfg['assets_manifest'], 'originals': pins,
+                    'source_manifest': cfg['assets_manifest'], 'assets': pins,
                     'activation_authorized': False}))
         for path in sorted((p for p in temp.rglob('*') if p.is_dir()), reverse=True):
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)

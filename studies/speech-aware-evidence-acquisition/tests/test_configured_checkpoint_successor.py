@@ -59,6 +59,11 @@ def test_prepare_atomic_held_and_preserves_original(case):
     out = tmp/'output'
     assert json.loads((out/'held-template.json').read_bytes())['activation_authorized'] is False
     assert (out/cfg['plan']['relpath']).read_bytes() == (tmp/'assets'/cfg['plan']['relpath']).read_bytes()
+    pins = json.loads((out/'pin-index.json').read_bytes())['assets']
+    assert set(pins) == set(json.loads((tmp/'manifest.json').read_bytes())['files'])
+    for name, pin in pins.items():
+        assert Path(pin['path']) == out/name
+        assert hashlib.sha256((out/name).read_bytes()).hexdigest() == pin['sha256']
     with pytest.raises(ValueError, match='fresh output'): run()
 
 
@@ -74,3 +79,9 @@ def test_refuses_invalid_or_unsupported_without_output(case, mutator):
     mutator(cfg)
     with pytest.raises(ValueError): run()
     assert not (tmp/'output').exists()
+
+
+@pytest.mark.parametrize('blob', [b'{"mode":"prepare","mode":"finalize"}', b'{"x":NaN}'])
+def test_strict_json_refuses_ambiguous_input(blob):
+    with pytest.raises(ValueError):
+        compiler.strict_json(blob)
