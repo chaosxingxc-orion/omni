@@ -53,17 +53,33 @@ def run(config_path):
     source = Path(c['source_state'])
     source_journal = ContactJournal(source, plan, 'raw-speech-agent-native-tools', source_root=cfg['repo'])
     source_cp = source / 'runs' / plan.run_id / plan.attempt_id / (plan.run_id + '.rows.ckpt.jsonl')
-    # Read a small consistent prefix, not a mutable whole-file snapshot.
+    # Snapshot through the requested row; verify the entire chain, including
+    # every trace, before trusting any field from that row.
+    lines = []
     with source_cp.open('rb') as f:
-        header_line, row_line = f.readline(), f.readline()
-    prefix = root / 'source-prefix.jsonl'; put(prefix, header_line + row_line)
+        for line in f:
+            assert line.endswith(b'\n'), 'selected row not found before torn tail'
+            lines.append(line)
+            if json.loads(line).get('sample_id') == c['sample_id']:
+                break
+        else:
+            raise ValueError('selected sample not found in checkpoint')
+    prefix = root / 'source-prefix.jsonl'; put(prefix, b''.join(lines))
     original = read_checkpoint(prefix)
-    assert len(original.rows) == 1 and original.rows[0].sample_id in ids
-    row = original.rows[0]
+    row = original.rows[-1]
+    assert row.sample_id == c['sample_id'] and row.sample_id in ids
     assert row.keep_defect() is None
+    roles = {visit['role_id'] for output in row.output_rows
+             for visit in output.get('native_episode_receipt', {}).get('role_visits', [])}
+    assert {'perception', 'slot', 'solver'} <= roles
+    source_record = json.loads(lines[-1])
+    put(root/'source-provenance.json', {'source_checkpoint': str(source_cp), 'prefix': pin(prefix),
+        'sample_id': row.sample_id, 'source_seq': row.seq, 'source_row_sha': source_record['sha'],
+        'source_row_bytes_sha256': digest(lines[-1]), 'trace_sha256': row.trace_sha256,
+        'role_visits': sorted(roles)})
     trace = [json.loads(line) for line in row.trace_lines]
     requests = [x['payload']['payload'] for x in trace if x['channel'] == 'MODEL_REQUEST' and x['record_id'].endswith('/request')]
-    assert requests and all(p['sample_id'] == row.sample_id for p in requests)
+    assert len(requests) == 3 and all(p['sample_id'] == row.sample_id for p in requests)
     roster_item = next(item for item in roster['items'] if item['sample_id'] == row.sample_id)
     for payload in requests:
         query = payload['raw_speech_query']
@@ -153,7 +169,8 @@ def run(config_path):
     assert compiled['new_model_calls'] == compiled['new_fit_calls'] == 0
     validation = json.loads((root/'package'/'validation.json').read_bytes())
     assert validation['ancestors'][0]['checkpoint_native_keepable_rows'] >= 1
-    put(root/'result.json', {'fixture_only':True,'registered_roster_count':len(ids),'source_rows':1,'source_contacts':len(requests),'compiler':compiled})
+    put(root/'result.json', {'fixture_only':True,'registered_roster_count':len(ids),'source_rows':1,'source_contacts':len(requests),
+        'source_provenance':pin(root/'source-provenance.json'),'compiler':compiled})
     return compiled
 
 
