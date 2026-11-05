@@ -6,6 +6,7 @@ Finalization is deliberately refused until the native terminal custody verifier
 can prove the complete generation and FIT histories.
 """
 import argparse
+import copy
 import ctypes
 import hashlib
 import json
@@ -69,6 +70,71 @@ def _publish_directory(source, destination):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def build_successor_documents(*, original, plan, fragments, target, dispatch, width,
+                              supply, declarations, bridge, registration_relpath, registration_sha256, data):
+    """Derive held successor documents from original registration and four fragments.
+
+    This pure compiler does not itself certify any terminal state or authorize use.
+    Callers must run native workload and checkpoint verification before publication.
+    """
+    from speech_aware_evidence_acquisition.core.config import _compose_fragments, protocol_hash
+    from speech_aware_evidence_acquisition.core.flight.campaign import CampaignCell
+    from speech_aware_evidence_acquisition.core.flight.checkpoint_compatibility import (
+        CheckpointCompatibility, validate_bridge_declarations)
+    from speech_aware_evidence_acquisition.core.flight.resume import resume_declarations_from_document
+    from speech_aware_evidence_acquisition.rails.dispatch_slot_fill import parse_dispatch_slot_fill
+    require(set(fragments) == {'model', 'dataset', 'baseline', 'experiment'}, 'four fragments required')
+    require(type(width) is int and 1 <= width <= 128, 'invalid width')
+    parse_dispatch_slot_fill({'dispatch': dispatch})
+    baseline = copy.deepcopy(fragments['baseline'])
+    experiment = copy.deepcopy(fragments['experiment'])
+    candidate = copy.deepcopy(original)
+    require(len(experiment['cells']) == 1, 'exactly one campaign cell required')
+    cell = experiment['cells'][0]
+    require(cell['run_id'] == original['run_id'] and cell['attempt_id'] == original['attempt_id'],
+            'original registration and campaign identity differ')
+    require(plan['execution_plan']['run_id'] == original['run_id'] and
+            plan['execution_plan']['attempt_id'] == original['attempt_id'] and
+            plan['execution_plan']['protocol_hash'] == original['protocol_hash'] and
+            plan['composed_config_hash'] == original['composed_config_hash'], 'original plan differs')
+    require(set(target) == {'attempt_id', 'fit_run_id', 'fit_attempt_id'} and
+            all(isinstance(v, str) and NAME.fullmatch(v) for v in target.values()), 'invalid successor identity')
+    require(target['attempt_id'] != original['attempt_id'] and
+            target['fit_run_id'] != original['fit_run_id'] and
+            target['fit_attempt_id'] != original['fit_attempt_id'], 'successor identity reused')
+    require(baseline['native_contact_fit']['run_id'] == original['fit_run_id'] and
+            baseline['native_contact_fit']['attempt_id'] == original['fit_attempt_id'], 'source FIT differs')
+    baseline['native_contact_fit']['run_id'] = target['fit_run_id']
+    baseline['native_contact_fit']['attempt_id'] = target['fit_attempt_id']
+    baseline['prepared_phase_supply'] = copy.deepcopy(supply)
+    if dispatch is None:
+        baseline.pop('dispatch', None)
+    else:
+        baseline['dispatch'] = copy.deepcopy(dispatch)
+    cell['attempt_id'] = target['attempt_id']
+    cell['resume_from'] = copy.deepcopy(declarations)
+    cell['checkpoint_compatibility'] = copy.deepcopy(bridge)
+    cell['readiness'] = {'state':'held', 'requirements':[], 'reason':'checkpoint successor requires native admission'}
+    campaign = CampaignCell.from_document(cell)
+    parsed = CheckpointCompatibility.from_document(bridge, attempt_id=target['attempt_id'])
+    validate_bridge_declarations(parsed, resume_declarations_from_document(campaign.resume_from))
+    candidate.update(target)
+    candidate['execution']['admitted_level'] = width
+    candidate['job_config']['execution']['admitted_level'] = width
+    require(isinstance(registration_sha256, str) and HEX.fullmatch(registration_sha256), 'original byte hash required')
+    candidate['predecessor_registration'] = {'relpath': logical(registration_relpath),
+        'sha256': registration_sha256}
+    names = {'model': original['model_fragment'],
+             'dataset': Path(original['dataset']['relpath']).stem,
+             'baseline': original['baseline'], 'experiment': original['experiment']}
+    docs = dict(fragments, baseline=baseline, experiment=experiment)
+    composed = _compose_fragments(names, docs, data)
+    candidate['composed_config_hash'] = composed.config_hash
+    candidate['protocol_hash'] = protocol_hash(composed.config_hash, composed.values['arm'],
+                                                original['split_identity_hash'])
+    return baseline, experiment, candidate
 
 
 def execute(config_path):
