@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Build a non-admitted, immutable checkpoint-successor preparation bundle.
+
+This first stage never reads a live ledger or invents terminal checkpoint pins.
+Finalization is deliberately refused until the native terminal custody verifier
+can prove the complete generation and FIT histories.
+"""
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+import sys
+sys.path.insert(0, str(ROOT / 'src'))
+from speech_aware_evidence_acquisition.core.atomic_file import publish_new
+
+HEX = re.compile(r'[0-9a-f]{64}\Z')
+NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*\Z')
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_pin(pin):
+    require(isinstance(pin, dict) and set(pin) == {'path', 'sha256'}, 'exact file pin required')
+    require(isinstance(pin['path'], str) and Path(pin['path']).is_absolute() and
+            isinstance(pin['sha256'], str) and HEX.fullmatch(pin['sha256']), 'invalid file pin')
+    path = Path(pin['path'])
+    require(not path.is_symlink() and path.is_file(), 'pinned file missing or symlink')
+    blob = path.read_bytes()
+    require(digest(blob) == pin['sha256'], 'pinned file hash changed')
+    return blob
+
+
+def encode(value):
+    return (json.dumps(value, sort_keys=True, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode()
+
+
+def logical(value):
+    require(isinstance(value, str) and value.startswith(('configs/', 'docs/')) and
+            not Path(value).is_absolute() and '..' not in Path(value).parts and
+            Path(value).suffix in ('.json', '.jsonl', '.md', '.txt'), 'invalid logical asset path')
+    return value
+
+
+def _publish_directory(source, destination):
+    # Linux renameat2 provides atomic no-replace publication even if the
+    # destination appears between validation and publication.
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = libc.renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
+    fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def execute(config_path):
+    cfg = json.loads(Path(config_path).read_bytes())
+    fields = {'schema', 'mode', 'repo', 'data', 'output', 'assets_manifest', 'candidate',
+              'plan', 'fragments', 'target', 'dispatch', 'width', 'supply'}
+    require(isinstance(cfg, dict) and set(cfg) == fields and
+            cfg['schema'] == 'saea-checkpoint-successor-compiler-v1', 'exact compiler schema required')
+    require(cfg['mode'] in ('prepare', 'finalize'), 'invalid compiler mode')
+    require(cfg['mode'] == 'prepare', 'finalize unavailable: native FIT endpoint closure is not implemented')
+    repo, data, out = (Path(cfg[k]) for k in ('repo', 'data', 'output'))
+    require(all(p.is_absolute() for p in (repo, data, out)) and repo.is_dir() and data.is_dir(), 'absolute existing roots required')
+    require(out.parent.is_dir() and not out.parent.is_symlink() and not os.path.lexists(out), 'fresh output required')
+    root = out.parent.resolve() / out.name
+    require(not any(root.is_relative_to(p.resolve()) or p.resolve().is_relative_to(root)
+                    for p in (repo, data)), 'output must be isolated from repo and data')
+    fragments = cfg['fragments']
+    require(isinstance(fragments, dict) and set(fragments) == {'model', 'dataset', 'baseline', 'experiment'} and
+            all(isinstance(x, str) and NAME.fullmatch(x) for x in fragments.values()), 'four named fragments required')
+    target = cfg['target']
+    require(isinstance(target, dict) and set(target) == {'attempt_id', 'fit_run_id', 'fit_attempt_id'} and
+            all(isinstance(x, str) and NAME.fullmatch(x) for x in target.values()), 'fresh successor identities required')
+    require(type(cfg['width']) is int and 1 <= cfg['width'] <= 128, 'bounded width required')
+    from speech_aware_evidence_acquisition.rails.dispatch_slot_fill import parse_dispatch_slot_fill
+    parse_dispatch_slot_fill({'dispatch': cfg['dispatch']})
+    manifest = json.loads(read_pin(cfg['assets_manifest']))
+    require(isinstance(manifest, dict) and set(manifest) == {'schema', 'files'} and
+            manifest['schema'] == 'saea-experiment-assets-v1' and isinstance(manifest['files'], dict), 'invalid assets manifest')
+    assets = {}
+    for name, pin in manifest['files'].items():
+        logical(name)
+        assets[name] = read_pin(pin)
+    def original(item):
+        require(isinstance(item, dict) and set(item) == {'relpath', 'sha256'}, 'logical source pin required')
+        name = logical(item['relpath'])
+        require(name in assets and digest(assets[name]) == item['sha256'], 'original source asset differs')
+        return json.loads(assets[name])
+    candidate, plan = original(cfg['candidate']), original(cfg['plan'])
+    for kind, name in fragments.items():
+        require('configs/' + kind + '/' + name + '.json' in assets, 'fragment absent from pinned assets')
+    require(candidate['experiment'] == fragments['experiment'] and candidate['baseline'] == fragments['baseline'] and
+            candidate['model_fragment'] == fragments['model'] and
+            candidate['dataset']['relpath'] == 'configs/dataset/' + fragments['dataset'] + '.json', 'registration fragment differs')
+    source = plan['execution_plan']
+    require(source['run_id'] == candidate['run_id'] and source['attempt_id'] == candidate['attempt_id'] and
+            source['protocol_hash'] == candidate['protocol_hash'] and
+            plan['composed_config_hash'] == candidate['composed_config_hash'], 'registered plan identity differs')
+    require(target['attempt_id'] != candidate['attempt_id'] and target['fit_run_id'] != candidate['fit_run_id'] and
+            target['fit_attempt_id'] != candidate['fit_attempt_id'], 'successor identities must be fresh')
+    supply = cfg['supply']
+    require(isinstance(supply, dict) and set(supply) == {'old', 'new'}, 'both supply pins required')
+    for pin in supply.values():
+        require(isinstance(pin, dict) and set(pin) == {'relpath', 'sha256'} and
+                isinstance(pin['relpath'], str) and not Path(pin['relpath']).is_absolute() and
+                '..' not in Path(pin['relpath']).parts, 'invalid supply pin')
+        path = (data / pin['relpath']).resolve()
+        require(path.is_relative_to(data.resolve()) and path.is_file() and
+                digest(path.read_bytes()) == pin['sha256'], 'supply pin differs')
+    require(json.loads((data / supply['old']['relpath']).read_bytes())['output'] ==
+            json.loads((data / supply['new']['relpath']).read_bytes())['output'], 'supply output differs')
+    base = json.loads(assets['configs/baseline/' + fragments['baseline'] + '.json'])
+    require(base['prepared_phase_supply'] == supply['old'], 'registered supply differs')
+    temp = Path(tempfile.mkdtemp(prefix='.' + out.name + '.', dir=out.parent))
+    try:
+        os.chmod(temp, 0o700)
+        pins = {}
+        for name in (cfg['candidate']['relpath'], cfg['plan']['relpath']):
+            path = temp / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            publish_new(path, assets[name])
+            pins[name] = {'path': str(out / name), 'sha256': digest(assets[name])}
+        template = {'schema': 'saea-checkpoint-successor-held-template-v1', 'status': 'HELD_STATIC_ONLY',
+                    'config': cfg, 'future_requirements': ['terminal attempts', 'checkpoint pins',
+                    'source review pins', 'generation and FIT contact custody'], 'activation_authorized': False}
+        publish_new(temp / 'held-template.json', encode(template))
+        publish_new(temp / 'pin-index.json', encode({'schema':'saea-checkpoint-successor-pin-index-v1',
+                    'source_manifest': cfg['assets_manifest'], 'originals': pins,
+                    'activation_authorized': False}))
+        for path in sorted((p for p in temp.rglob('*') if p.is_dir()), reverse=True):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
+        fd = os.open(temp, os.O_RDONLY | os.O_DIRECTORY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+        _publish_directory(temp, out)
+    finally:
+        if temp.exists(): shutil.rmtree(temp)
+    return {'status':'HELD_STATIC_ONLY', 'output':str(out), 'activation_authorized':False,
+            'new_model_calls':0, 'new_fit_calls':0}
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', required=True)
+    print(json.dumps(execute(parser.parse_args().config), sort_keys=True))
