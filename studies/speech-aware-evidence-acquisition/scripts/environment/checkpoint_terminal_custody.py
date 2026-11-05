@@ -655,13 +655,26 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
             key = (intent['sample_id'], intent['agent_contact_id'])
             if contact_canonical(comparable_request(payload)) not in fitted.get(key, []):
                 raise ValueError('observed generation lacks matching successful FIT')
+        incomplete_rows, native_keepable = {}, 0
         for row in doc.rows:
             if row.sample_id not in ids:
                 raise ValueError('checkpoint sample outside registered roster')
-            if row.keep_defect() is None:
+            defect = row.keep_defect()
+            if defect is None:
+                output = row.output_rows[0]
+                trace_records = [json.loads(line) for line in row.trace_lines]
+                present = {record['record_id'] for record in trace_records}
+                rid = output.get('request_id')
+                if len(row.output_rows) != 1 or output.get('sample_id') != row.sample_id:
+                    defect = 'the stored record does not name its own sample'
+                elif {f'{rid}/request', f'{rid}/response'} - present:
+                    defect = 'the stored trace lacks the request/response the stored record names'
+            if defect is not None:
+                incomplete_rows[row.sample_id] = defect
+                continue
+            if defect is None:
                 requests, responses = {}, {}
-                for line in row.trace_lines:
-                    record = json.loads(line)
+                for record in trace_records:
                     channel, record_id, payload = record['channel'], record['record_id'], record['payload']
                     if channel == 'MODEL_REQUEST' and record_id.endswith('/request'):
                         rid = record_id[:-len('/request')]
@@ -695,8 +708,52 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
                             or responses[rid].get('response_text_sha256') != hashlib.sha256(text.encode('utf-8')).hexdigest()
                             or responses[rid].get('usage') != usage):
                         raise ValueError('checkpoint response text or usage differs from journal')
+                rid = output.get('request_id')
+                if rid in requests:
+                    contact = journal.inspect(rid)
+                    if (output.get('request_sha256') != contact['intent']['request_sha256']
+                            or output.get('response_sha256') != contact['response']['response_sha256']):
+                        raise ValueError('checkpoint canonical output hashes differ from observed journal')
+                else:
+                    from speech_aware_evidence_acquisition.rails.native_episode_receipt import validate_native_episode_delivery_receipt
+                    from speech_aware_evidence_acquisition.core.delivery import (
+                        native_abstention_records, native_context_abstention_records,
+                        native_seal_refusal_abstention_records)
+                    try:
+                        delivery = validate_native_episode_delivery_receipt(output['native_episode_receipt'])
+                        disposition = delivery.terminal_disposition
+                        if delivery.kind == 'context-abstention':
+                            derived = native_context_abstention_records(sample_id=row.sample_id, disposition=disposition)
+                        elif delivery.kind == 'abstention':
+                            source_contact = delivery.final_contact
+                            source_id = source_contact['request_id']
+                            if source_id not in requests or any(source_contact.get(k) != v for k, v in {
+                                    'request_sha256':requests[source_id]['payload_sha256'],
+                                    'response_sha256':responses[source_id]['response_sha256'],
+                                    'response_text_sha256':responses[source_id]['response_text_sha256']}.items()):
+                                raise ValueError('abstention source differs from observed journal')
+                            if disposition['reason'] == 'seal_refusal':
+                                derived = native_seal_refusal_abstention_records(sample_id=row.sample_id,
+                                    source_contact=source_contact, seal_refusal=disposition['seal_refusal'])
+                            else:
+                                derived = native_abstention_records(sample_id=row.sample_id,
+                                    source_contact=source_contact, finish_reason=disposition['finish_reason'])
+                        else:
+                            raise ValueError('canonical request lacks observed model contact')
+                        derived_id, request_doc, response_doc = derived
+                        records = [r for r in trace_records if r['record_id'] in {derived_id+'/request', derived_id+'/response'}]
+                        if (rid != derived_id or len(records) != 2
+                                or {r['record_id']: (r['channel'], r['payload']) for r in records} != {
+                                    derived_id+'/request':('TOOL', request_doc), derived_id+'/response':('TOOL', response_doc)}
+                                or output.get('request_sha256') != request_doc['payload_sha256']
+                                or output.get('response_sha256') != response_doc['response_sha256']):
+                            raise ValueError('derived canonical identity differs')
+                    except (KeyError, TypeError, ValueError) as error:
+                        raise ValueError('checkpoint derived output identity differs') from error
+                native_keepable += 1
         results.append({'generation': observed, 'fit':fit, 'checkpoint_sha256':doc.sha256,
-                        'checkpoint_complete_rows':doc.complete_rows, 'lease_session_id':lease.get('session_id')})
+                        'checkpoint_complete_rows':doc.complete_rows, 'checkpoint_native_keepable_rows':native_keepable,
+                        'checkpoint_incomplete_rows':incomplete_rows, 'lease_session_id':lease.get('session_id')})
     validate_ancestry(graph, candidate['attempt_id'])
     ledger_roots = {str(Path(a['generation_root']).resolve()) for a in ancestors}
     if len(ledger_roots) != 1:

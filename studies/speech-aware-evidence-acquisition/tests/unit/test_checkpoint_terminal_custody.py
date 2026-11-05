@@ -236,7 +236,8 @@ def test_full_terminal_fixture(tmp_path):
                   'payload':{'payload':p,'payload_sha256':digest(canonical(p))}},
                  {'channel':'MODEL_RESPONSE','record_id':rid+'/response',
                   'payload':dict(response_trace)}]
-        writer.append_row(sample_id=p['sample_id'], complete=True, output_rows=[{'sample_id':p['sample_id']}],
+        writer.append_row(sample_id=p['sample_id'], complete=True, output_rows=[{'sample_id':p['sample_id'],
+                          'request_id':rid,'request_sha256':digest(canonical(p)),'response_sha256':digest(response_bytes)}],
                           trace_lines=[json.dumps(x) for x in trace])
     writer.close(); checkpoint = writer.path
     attempt = {'schema':'saea-attempt-v1','state':'ABORTED','run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id,
@@ -314,6 +315,8 @@ def test_full_terminal_fixture(tmp_path):
     result = validate_terminal_custody(cfg=cfg,candidate={'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id},plan=plan_doc,data=data)
     assert result['generation_calls'] == 2 and result['fit_endpoint_calls'] == 2
     assert result['ancestors'][0]['checkpoint_complete_rows'] == 2
+    assert result['ancestors'][0]['checkpoint_native_keepable_rows'] == 2
+    assert result['ancestors'][0]['checkpoint_incomplete_rows'] == {}
 
     def audit():
         return validate_terminal_custody(cfg=cfg,candidate={'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id},plan=plan_doc,data=data)
@@ -358,13 +361,92 @@ def test_full_terminal_fixture(tmp_path):
                  {'channel':'MODEL_RESPONSE','record_id':rid+'/response',
                   'payload':{**response_trace,'text':'tampered' if rid == 'request' else response_trace['text'],
                              'response_text_sha256':digest(b'tampered') if rid == 'request' else response_trace['response_text_sha256']}}]
-        bad_writer.append_row(sample_id=p['sample_id'], complete=True, output_rows=[{'sample_id':p['sample_id']}],
+        bad_writer.append_row(sample_id=p['sample_id'], complete=True, output_rows=[{'sample_id':p['sample_id'],
+                              'request_id':rid,'request_sha256':digest(canonical(p)),'response_sha256':digest(response_bytes)}],
                               trace_lines=[json.dumps(x) for x in trace])
     bad_writer.close()
     ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
     cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint.read_bytes()); reseal()
     with pytest.raises(ValueError, match='response text or usage differs'):
         audit()
+    checkpoint.write_bytes(checkpoint_blob)
+    ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
+    cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint_blob); reseal()
+    from speech_aware_evidence_acquisition.core.delivery import native_abstention_records, native_context_abstention_records
+    contact = {'agent_contact_id':contact1,'request_id':'request','request_sha256':digest(canonical(payload)),
+               'response_sha256':digest(response_bytes),'response_text_sha256':digest(b'fixture response')}
+    finite_receipt = {'role_visits':[],'planner_routes':[],
+        'interrupted_role':{'role_id':'perception','stage':'perception','execution_receipt':{'contacts':[contact],'final_contact':contact}},
+        'terminal_disposition':{'reason':'finite_completion','finish_reason':'length','role_id':'perception',
+            'stage':'perception','revision_count':0,'planner_accepted':False,'rejected_contact':contact},
+        'abstention_receipt':{'source_contact':contact}}
+    context_disposition = {'reason':'context_compaction','role_id':'perception','stage':'perception','revision_count':0,
+        'planner_accepted':False,'compaction_pass':1,'dropped_identifiers':[],'tokens_before':120,
+        'tokens_after':110,'limit_tokens':100,'source':'dispatch-budget','server_message':None}
+    context_receipt = {'role_visits':[],'planner_routes':[],
+        'interrupted_role':{'role_id':'perception','stage':'perception'},'terminal_disposition':context_disposition,
+        'abstention_receipt':{'source_contact':None,'reason':'context_compaction','source':'dispatch-budget'}}
+    for kind in ('finite', 'context'):
+        checkpoint.unlink()
+        fallback = RowCheckpointWriter(checkpoint.parent,source_plan.run_id,source_plan.attempt_id,identity=header)
+        if kind == 'finite':
+            derived = native_abstention_records(sample_id=sample,source_contact=contact,finish_reason='length')
+            receipt = finite_receipt
+            trace = [{'channel':'MODEL_REQUEST','record_id':'request/request',
+                      'payload':{'payload':payload,'payload_sha256':digest(canonical(payload))}},
+                     {'channel':'MODEL_RESPONSE','record_id':'request/response','payload':dict(response_trace)}]
+        else:
+            derived = native_context_abstention_records(sample_id=sample,disposition=context_disposition)
+            receipt = context_receipt; trace = []
+        derived_id, request_doc, response_doc = derived
+        trace.extend([{'channel':'TOOL','record_id':derived_id+'/request','payload':request_doc},
+                      {'channel':'TOOL','record_id':derived_id+'/response','payload':response_doc}])
+        fallback.append_row(sample_id=sample,complete=True,output_rows=[{'sample_id':sample,'request_id':derived_id,
+            'request_sha256':request_doc['payload_sha256'],'response_sha256':response_doc['response_sha256'],
+            'native_episode_receipt':receipt}],trace_lines=[json.dumps(x) for x in trace])
+        fallback.close()
+        ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
+        cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint.read_bytes()); reseal()
+        classified = audit()['ancestors'][0]
+        assert classified['checkpoint_complete_rows'] == 1 and classified['checkpoint_native_keepable_rows'] == 1
+        assert classified['checkpoint_incomplete_rows'] == {}
+    checkpoint.write_bytes(checkpoint_blob)
+    ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
+    cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint_blob); reseal()
+    for fault in ('sample', 'request', 'response_hash'):
+        checkpoint.unlink()
+        altered = RowCheckpointWriter(checkpoint.parent, source_plan.run_id, source_plan.attempt_id, identity=header)
+        for p in (payload, payload2):
+            rid = p['request_id']
+            out = {'sample_id':p['sample_id'],'request_id':rid,'request_sha256':digest(canonical(p)),
+                   'response_sha256':digest(response_bytes)}
+            if rid == 'request':
+                if fault == 'sample': out['sample_id'] = sample2
+                if fault == 'request': out['request_id'] = 'request2'
+                if fault == 'response_hash': out['response_sha256'] = '0'*64
+            trace = [{'channel':'MODEL_REQUEST','record_id':rid+'/request',
+                      'payload':{'payload':p,'payload_sha256':digest(canonical(p))}},
+                     {'channel':'MODEL_RESPONSE','record_id':rid+'/response','payload':dict(response_trace)}]
+            altered.append_row(sample_id=p['sample_id'], complete=True, output_rows=[out],
+                               trace_lines=[json.dumps(x) for x in trace])
+        altered.close()
+        ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
+        cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint.read_bytes()); reseal()
+        if fault == 'response_hash':
+            with pytest.raises(ValueError, match='canonical output hashes'):
+                audit()
+        else:
+            classified = audit()['ancestors'][0]
+            assert classified['checkpoint_complete_rows'] == 2
+            assert classified['checkpoint_native_keepable_rows'] == 1
+            assert sample in classified['checkpoint_incomplete_rows']
+            from speech_aware_evidence_acquisition.core.flight.resume import read_checkpoint_predecessor
+            native = read_checkpoint_predecessor(run_id=source_plan.run_id,attempt_id=source_plan.attempt_id,
+                attempt_dir=checkpoint.parent,expected_checkpoint_sha256=digest(checkpoint.read_bytes()),
+                materialize_dir=tmp_path/('native-'+fault),protocol_hash=source_plan.protocol_hash,
+                split_identity_hash=split,implementation=header['implementation'])
+            assert native.complete_sample_ids == (sample2,)
+            assert native.incomplete[sample] == classified['checkpoint_incomplete_rows'][sample]
     checkpoint.write_bytes(checkpoint_blob)
     ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
     cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint_blob); reseal()
@@ -460,7 +542,8 @@ def test_full_terminal_fixture(tmp_path):
                            'payload':{'payload':p,'payload_sha256':digest(canonical(p))}}),
                 json.dumps({'channel':'MODEL_RESPONSE','record_id':rid+'/response','payload':dict(response_trace)})]
     old_writer.append_row(sample_id=sample,complete=True,
-        output_rows=[{'sample_id':sample,'request_id':'request','text':'fixture response'}],trace_lines=native_trace(payload))
+        output_rows=[{'sample_id':sample,'request_id':'request','request_sha256':digest(canonical(payload)),
+                      'response_sha256':digest(response_bytes),'text':'fixture response'}],trace_lines=native_trace(payload))
     old_writer.close()
     first_decl = {'attempt_id':source_plan.attempt_id,'checkpoint_sha256':digest(checkpoint.read_bytes())}
     ancestor['checkpoint'] = pin(checkpoint)
@@ -501,7 +584,8 @@ def test_full_terminal_fixture(tmp_path):
     middle_attempt = json.loads(middle_attempt_path.read_bytes())
     middle_writer = RowCheckpointWriter(data/'runs'/middle_plan.run_id/middle_id,middle_plan.run_id,middle_id,identity=middle_header)
     middle_writer.append_row(sample_id=sample2,complete=True,
-        output_rows=[{'sample_id':sample2,'request_id':'middle-request','text':'fixture response'}],trace_lines=native_trace(middle_payload))
+        output_rows=[{'sample_id':sample2,'request_id':'middle-request','request_sha256':digest(canonical(middle_payload)),
+                      'response_sha256':digest(response_bytes),'text':'fixture response'}],trace_lines=native_trace(middle_payload))
     middle_writer.close(); middle_cp = middle_writer.path
     middle_decl = {'attempt_id':middle_id,'checkpoint_sha256':digest(middle_cp.read_bytes())}
     middle_plan_doc = {'execution_plan':asdict(middle_plan),'composed_config_hash':composed2.config_hash}
