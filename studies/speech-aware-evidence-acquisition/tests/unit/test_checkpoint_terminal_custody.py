@@ -118,7 +118,7 @@ def test_native_settlement_pins_and_observed_set(tmp_path):
     lockpath.write_bytes(canonical(lock))
     receipt = {'container': 'container-id', 'state': {'Running': False, 'Status': 'exited', 'Pid': 0},
                'attempt': attempt, 'observed_requests': ['request'],
-               'quiescence': {'queues': {'8200': {'vllm:num_requests_running': 0, 'vllm:num_requests_waiting': 0}}, 'established_connections': [], 'time': 1.0},
+               'quiescence': {'queues': {'8200': {'vllm:num_requests_running': 0, 'vllm:num_requests_waiting': 0}}, 'established_connections': [], 'observed_at': 1.0},
                'lease_sha256': digest(lockpath.read_bytes()), 'no_model_calls': True}
     recpath = tmp_path / 'reconciliation.json'
     recpath.write_bytes(canonical(receipt))
@@ -131,6 +131,7 @@ def test_native_settlement_pins_and_observed_set(tmp_path):
 
 def test_full_terminal_fixture(tmp_path):
     import subprocess
+    import copy
     from dataclasses import asdict, replace
     from _vllm_world import VllmWorld, PROTOCOL_ARGS
     from speech_aware_evidence_acquisition.core.config import _compose_fragments, protocol_hash
@@ -147,15 +148,16 @@ def test_full_terminal_fixture(tmp_path):
     repo = tmp_path / 'git'; repo.mkdir()
     study = repo / STUDY_PREFIX
     data = tmp_path / 'data'; data.mkdir()
-    sample = '5000001'; arm = 'raw-speech-agent-native-tools'
-    split = split_identity_hash(prefixed('earnings22-original', [sample]))
+    sample = '5000001'; sample2 = '5000002'; arm = 'raw-speech-agent-native-tools'
+    split = split_identity_hash(prefixed('earnings22-original', [sample, sample2]))
     names = {'model':'m','dataset':'d','baseline':'b','experiment':'e'}
     model = {'transport':'vllm', 'server_args':PROTOCOL_ARGS, 'model_materialization_root':str(world.materialization_root),
              'runtime_receipt':'receipts/runtime-vllm.json'}
     base = {'arm':arm, 'policy':'phase-native-intent-slot-batched-v1',
-            'native_contact_fit':{'run_id':'SAEA-FIT-UNIT-TEST','attempt_id':'fit-v1','contact_cap':3}}
+            'native_contact_fit':{'run_id':'SAEA-FIT-UNIT-TEST','attempt_id':'fit-v1','contact_cap':6}}
     source_plan = _plan(split_identity_hash=split)
-    exp = {'cells':[{'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id}]}
+    exp = {'cells':[{'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id}],
+           'execution_plan':{k:getattr(source_plan,k) for k in ('execution_profile','split_role','planned_model_calls','planned_speech_audio_seconds','planned_gpu_hours')}}
     docs = {'model':model,'dataset':{'fixture_dataset':'test'},'baseline':base,'experiment':exp}
     def put(path, value):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -190,17 +192,32 @@ def test_full_terminal_fixture(tmp_path):
     header = {'config_hash':composed.config_hash,'protocol_hash':source_plan.protocol_hash,'split_identity_hash':split,
               'implementation':{k:digest((study/p).read_bytes()) for k,p in IMPLEMENTATION.items()}}
     writer = RowCheckpointWriter(data/'runs'/source_plan.run_id/source_plan.attempt_id,source_plan.run_id,source_plan.attempt_id,identity=header)
-    writer.close(); checkpoint = writer.path
     journal = ContactJournal(data,source_plan,arm)
-    payload = _payload(request_id='request',history=[{'role':'control','contact_id':'solver:1'}])
+    contact1 = 'phase-native-intent-slot-batched-v1:perception:0:'+sample
+    contact2 = 'phase-native-intent-slot-batched-v1:perception:0:'+sample2
+    payload = _payload(request_id='request',history=[{'role':'control','contact_id':contact1}])
     payload['raw_speech_query'] = {'media_relpath':'audio.wav','sha256':'a'*64}
     journal.intent(payload); journal.response('request',digest(canonical(payload)),b'{}',0.1)
+    payload2 = _payload(request_id='request2', sample_id=sample2, speech_ref='earnings22-original/'+sample2,
+                        media_relpath='datasets/earnings21-22/earnings22/media/'+sample2+'.mp3',
+                        history=[{'role':'control','contact_id':contact2}])
+    payload2['raw_speech_query'] = {'media_relpath':'audio2.wav','sha256':'b'*64}
+    journal.intent(payload2); journal.response('request2',digest(canonical(payload2)),b'{}',0.1)
+    for p in (payload, payload2):
+        rid = p['request_id']
+        trace = [{'channel':'MODEL_REQUEST','record_id':rid+'/request',
+                  'payload':{'payload':p,'payload_sha256':digest(canonical(p))}},
+                 {'channel':'MODEL_RESPONSE','record_id':rid+'/response',
+                  'payload':{'text':'{}','response_sha256':digest(b'{}')}}]
+        writer.append_row(sample_id=p['sample_id'], complete=True, output_rows=[{'sample_id':p['sample_id']}],
+                          trace_lines=[json.dumps(x) for x in trace])
+    writer.close(); checkpoint = writer.path
     attempt = {'schema':'saea-attempt-v1','state':'ABORTED','run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id,
-               'carrier_lock_key':source_plan.carrier_lock_key,'actual':{'calls':1,'audio_seconds':payload['audio_seconds']}}
+               'carrier_lock_key':source_plan.carrier_lock_key,'actual':{'calls':2,'audio_seconds':200.0}}
     attempt_path = data/'attempts'/source_plan.run_id/(source_plan.attempt_id+'.json'); put(attempt_path,attempt)
     roster_path = tmp_path/'roster.json'
     put(roster_path,{'carrier_lock_key':source_plan.carrier_lock_key,'split_role':source_plan.split_role,
-                     'split_identity_hash':split,'items':[{'sample_id':sample}]})
+                     'split_identity_hash':split,'items':[{'sample_id':sample},{'sample_id':sample2}]})
     plan_doc = {'execution_plan':asdict(source_plan),'composed_config_hash':composed.config_hash}
     plan_path = tmp_path/'plan.json'; put(plan_path,plan_doc)
     session = required_identity(fragment=model,model_fragment='m',runtime_receipt=world.receipt(),
@@ -209,29 +226,49 @@ def test_full_terminal_fixture(tmp_path):
     impl = {k:digest((study/'src/speech_aware_evidence_acquisition'/v).read_bytes()) for k,v in implementation.items()}
     inputs = artifact_inputs(config=composed.values,split_identity_hash=split,sources={'boundary_sha256':boundary,
                    'required_identity':session,'runtime_receipt':world.receipt(),'implementation':impl})
-    key = object_digest({'sample_id':sample,'agent_contact_id':'solver:1'})
-    native = {'sample_id':sample,'agent_contact_id':'solver:1','contact_identity_sha256':key,
+    key = object_digest({'sample_id':sample,'agent_contact_id':contact1})
+    native = {'sample_id':sample,'agent_contact_id':contact1,'contact_identity_sha256':key,
               'capacity_scope':'actual-variable-trajectory-contact','raw_speech_query':payload['raw_speech_query']}
-    fit_plan = replace(source_plan,run_id=base['native_contact_fit']['run_id'],attempt_id='fit-v1',planned_model_calls=3)
+    fit_plan = replace(source_plan,run_id=base['native_contact_fit']['run_id'],attempt_id='fit-v1',planned_model_calls=6)
     fit_root = data/'prepared'/fit_plan.run_id/fit_plan.attempt_id; fit_root.mkdir(parents=True)
     artifact = fit_root/(key+'.request-fit.json')
-    output = {'sample_id':sample,'agent_contact_id':'solver:1','contact_identity_sha256':key,'boundary_sha256':boundary,
+    output = {'sample_id':sample,'agent_contact_id':contact1,'contact_identity_sha256':key,'boundary_sha256':boundary,
               'every_request_fits':True,'rows':[{'measured_prompt_tokens':42}],'session_id':'session',
               'session_identity_sha256':object_digest(session),'contacts':1,'contact_counts':{'POST /tokenize':1},'cumulative_contacts':1}
     artifact.write_bytes(_artifact_bytes(kind='request-fit',inputs={**inputs,'native_contact':native,'fit_plan':asdict(fit_plan)},output=output,contact_class='tokenizer'))
     endpoint = Path(str(artifact)+'.contacts.jsonl')
-    put(endpoint,canonical({'sample_id':sample,'agent_contact_id':'solver:1','contact_identity_sha256':key,'contact':1,
+    put(endpoint,canonical({'sample_id':sample,'agent_contact_id':contact1,'contact_identity_sha256':key,'contact':1,
             'method':'POST','route':'/tokenize','run_id':fit_plan.run_id,'attempt_id':fit_plan.attempt_id,
             'generation_run_id':source_plan.run_id,'session_id':'session'})+b'\n')
     NativeFitJournal(data,source_plan,arm).record(payload,inputs,{'path':str(artifact),'sha256':digest(artifact.read_bytes()),
-        'sample_id':sample,'agent_contact_id':'solver:1','contact_identity_sha256':key,'contact_class':'tokenizer'},42,session)
+        'sample_id':sample,'agent_contact_id':contact1,'contact_identity_sha256':key,'contact_class':'tokenizer'},42,session)
     custody_path = next(journal.root.glob('*.fit.json'))
     custody_doc = json.loads(custody_path.read_bytes())
     custody_doc['receipt']['path'] = str(world.materialization_root/'prepared'/fit_plan.run_id/fit_plan.attempt_id/artifact.name)
     custody_path.write_bytes(canonical(custody_doc))
+    boundary2 = boundary_identity((payload2,))
+    inputs2 = artifact_inputs(config=composed.values,split_identity_hash=split,sources={'boundary_sha256':boundary2,
+                   'required_identity':session,'runtime_receipt':world.receipt(),'implementation':impl})
+    key2 = object_digest({'sample_id':sample2,'agent_contact_id':contact2})
+    native2 = {'sample_id':sample2,'agent_contact_id':contact2,'contact_identity_sha256':key2,
+               'capacity_scope':'actual-variable-trajectory-contact','raw_speech_query':payload2['raw_speech_query']}
+    artifact2 = fit_root/(key2+'.request-fit.json')
+    output2 = {**output,'sample_id':sample2,'agent_contact_id':contact2,'contact_identity_sha256':key2,
+               'boundary_sha256':boundary2,'cumulative_contacts':2}
+    artifact2.write_bytes(_artifact_bytes(kind='request-fit',inputs={**inputs2,'native_contact':native2,'fit_plan':asdict(fit_plan)},output=output2,contact_class='tokenizer'))
+    endpoint2 = Path(str(artifact2)+'.contacts.jsonl')
+    put(endpoint2,canonical({'sample_id':sample2,'agent_contact_id':contact2,'contact_identity_sha256':key2,'contact':2,
+            'method':'POST','route':'/tokenize','run_id':fit_plan.run_id,'attempt_id':fit_plan.attempt_id,
+            'generation_run_id':source_plan.run_id,'session_id':'session'})+b'\n')
+    NativeFitJournal(data,source_plan,arm).record(payload2,inputs2,{'path':str(artifact2),'sha256':digest(artifact2.read_bytes()),
+        'sample_id':sample2,'agent_contact_id':contact2,'contact_identity_sha256':key2,'contact_class':'tokenizer'},42,session)
+    for cp in journal.root.glob('*.fit.json'):
+        d = json.loads(cp.read_bytes())
+        d['receipt']['path'] = str(world.materialization_root/'prepared'/fit_plan.run_id/fit_plan.attempt_id/Path(d['receipt']['path']).name)
+        cp.write_bytes(canonical(d))
     lock_path = tmp_path/'preserved-flight.lock.json'; put(lock_path,{'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id,'pid':10,'session_id':'session'})
     reconciliation = tmp_path/'reconciliation.json'; put(reconciliation,{'container':'id','state':{'Running':False,'Status':'exited','Pid':0},
-        'attempt':attempt,'observed_requests':['request'],'quiescence':{'queues':{'8200':{'vllm:num_requests_running':0,'vllm:num_requests_waiting':0}},'established_connections':[], 'time':1.0},
+        'attempt':attempt,'observed_requests':['request','request2'],'quiescence':{'queues':{str(port):{'vllm:num_requests_running':0,'vllm:num_requests_waiting':0} for port in (8200,8201)},'established_connections':[], 'observed_at':1.0},
         'lease_sha256':digest(lock_path.read_bytes()),'no_model_calls':True})
     dummy = pin(obj)
     bridge = {'schema':'saea-checkpoint-image-release-v1','predecessor_commit':commit,'predecessor_fragments':names,
@@ -248,8 +285,99 @@ def test_full_terminal_fixture(tmp_path):
            'checkpoint_sha256':digest(checkpoint.read_bytes())},'bridge':bridge,'evidence':[pin(index),pin(plan_path),pin(checkpoint),
            pin(roster_path),pin(reconciliation),pin(lock_path),pin(receipt_path)]}}
     result = validate_terminal_custody(cfg=cfg,candidate={'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id},plan=plan_doc,data=data)
-    assert result['generation_calls'] == 1 and result['fit_endpoint_calls'] == 1
+    assert result['generation_calls'] == 2 and result['fit_endpoint_calls'] == 2
+    assert result['ancestors'][0]['checkpoint_complete_rows'] == 2
 
+    def audit():
+        return validate_terminal_custody(cfg=cfg,candidate={'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id},plan=plan_doc,data=data)
+    def reseal():
+        for item in inventory:
+            root = Path(item['root'])
+            item['files'] = {p.relative_to(root).as_posix():digest(p.read_bytes()) for p in root.rglob('*') if p.is_file()}
+        put(index,{'schema':'saea-checkpoint-terminal-custody-v1','ancestors':[ancestor],'inventory':inventory})
+        cfg['terminal']['evidence'][0] = pin(index)
+    response_path = journal._path('request', 'response')
+    response_blob = response_path.read_bytes()
+    response_path.unlink(); reseal()
+    with pytest.raises(ValueError, match='unknown'):
+        audit()
+    response_path.write_bytes(response_blob); reseal()
+    with pytest.raises(ValueError, match='candidate root'):
+        validate_terminal_custody(cfg=cfg,candidate={'run_id':source_plan.run_id,'attempt_id':'missing'},plan=plan_doc,data=data)
+    original_rec = reconciliation.read_bytes()
+    rec = json.loads(original_rec); del rec['quiescence']['queues']['8201']; put(reconciliation,rec)
+    ancestor['reconciliation'] = pin(reconciliation); cfg['terminal']['evidence'][4] = pin(reconciliation); reseal()
+    with pytest.raises(ValueError, match='quiet endpoints'):
+        audit()
+    reconciliation.write_bytes(original_rec); ancestor['reconciliation'] = pin(reconciliation); cfg['terminal']['evidence'][4] = pin(reconciliation); reseal()
+    bad_plan = copy.deepcopy(plan_doc); bad_plan['execution_plan']['planned_model_calls'] += 1
+    put(plan_path,bad_plan); ancestor['plan'] = pin(plan_path); cfg['terminal']['evidence'][1] = pin(plan_path); reseal()
+    with pytest.raises(ValueError, match='budget differs'):
+        validate_terminal_custody(cfg=cfg,candidate={'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id},plan=bad_plan,data=data)
+    put(plan_path,plan_doc); ancestor['plan'] = pin(plan_path); cfg['terminal']['evidence'][1] = pin(plan_path); reseal()
+    custody_path = next(p for p in journal.root.glob('*.fit.json') if json.loads(p.read_bytes())['payload']['request_id'] == 'request')
+    custody_blob = custody_path.read_bytes(); custody_path.unlink(); reseal()
+    with pytest.raises(ValueError, match='matching successful FIT'):
+        audit()
+    custody_path.write_bytes(custody_blob); reseal()
+    assert audit()['generation_calls'] == 2
+    checkpoint_blob = checkpoint.read_bytes()
+    checkpoint.unlink()
+    bad_writer = RowCheckpointWriter(checkpoint.parent, source_plan.run_id, source_plan.attempt_id, identity=header)
+    for p in (payload, payload2):
+        rid = p['request_id']
+        trace = [{'channel':'MODEL_REQUEST','record_id':rid+'/request',
+                  'payload':{'payload':p,'payload_sha256':digest(canonical(p))}},
+                 {'channel':'MODEL_RESPONSE','record_id':rid+'/response',
+                  'payload':{'text':'{}','response_sha256':'0'*64 if rid == 'request' else digest(b'{}')}}]
+        bad_writer.append_row(sample_id=p['sample_id'], complete=True, output_rows=[{'sample_id':p['sample_id']}],
+                              trace_lines=[json.dumps(x) for x in trace])
+    bad_writer.close()
+    ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
+    cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint.read_bytes()); reseal()
+    with pytest.raises(ValueError, match='checkpoint trace differs'):
+        audit()
+    checkpoint.write_bytes(checkpoint_blob)
+    ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
+    cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint_blob); reseal()
+
+    # The same durable fixture also exercises a normal GenerationLease context
+    # exit: no preserved lease is accepted unless the observation was captured
+    # under the stable guard and binds the exited producer and receipt.
+    natural_path = tmp_path/'natural-observation.json'
+    session_path = tmp_path/'session.json'
+    put(session_path, {'session_id':'session','identity':{'runtime_receipt_sha256':digest(receipt_path.read_bytes())},
+                       'deployment_instance_ids':[i['instance_id'] for i in world.receipt()['deployment']['instances']]})
+    producer_path = tmp_path/'producer.json'
+    producer = {'schema':'saea-natural-producer-pin-v1','plan':pin(plan_path),'runtime_receipt':pin(receipt_path),
+                'container_id':'id','producer_pid':10,'producer_start_ticks':1,'boot_id':'boot-fixture',
+                'guard':{'device':1,'inode':2},
+                'session_id':'session','session':pin(session_path)}
+    put(producer_path, producer)
+    natural = {'schema':'saea-natural-terminal-observation-v1','mode':'natural-drain',
+        'container':{'id':'id','state':{'Running':False,'Status':'exited','Pid':0}},
+        'boot_id':'boot-fixture','producer_pid':10,'session_id':'session',
+        'guard':{'device':1,'inode':2},'lease_absent_under_guard':True,
+            'producer_start_ticks':1,'producer_identity_sha256':digest(producer_path.read_bytes()),
+        'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id,
+        'plan_sha256':digest(plan_path.read_bytes()),'attempt_sha256':digest(attempt_path.read_bytes()),
+        'runtime_receipt_sha256':digest(receipt_path.read_bytes()),'session_sha256':digest(session_path.read_bytes()),
+        'observed_requests':['request','request2'],'quiescence':{'queues':{str(port):{'vllm:num_requests_running':0,'vllm:num_requests_waiting':0} for port in (8200,8201)},
+            'established_connections':[],'observed_at':1.0},'captured_at':1.0}
+    put(natural_path,natural)
+    natural_index = {'schema':'saea-checkpoint-terminal-custody-v1','ancestors':[{
+        **ancestor,'terminal_mode':'natural-drain','reconciliation':pin(natural_path),'lease':{'absent':True},
+        'producer_identity':pin(producer_path)}],
+        'inventory':inventory}
+    put(index,natural_index)
+    natural_cfg = copy.deepcopy(cfg)
+    natural_cfg['terminal']['evidence'] = [pin(index),pin(plan_path),pin(checkpoint),pin(roster_path),pin(natural_path),pin(receipt_path),pin(producer_path),pin(session_path)]
+    with pytest.raises(ValueError, match='producer process provenance'):
+        validate_terminal_custody(cfg=natural_cfg,
+            candidate={'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id},plan=plan_doc,data=data)
+
+    put(index,{'schema':'saea-checkpoint-terminal-custody-v1','ancestors':[ancestor],'inventory':inventory})
+    cfg['terminal']['evidence'][0] = pin(index)
     import copy
     wrong = copy.deepcopy(cfg)
     wrong['terminal']['resume_from']['attempt_id'] = 'other'
@@ -265,3 +393,80 @@ def test_full_terminal_fixture(tmp_path):
     journal._path('request','response').unlink()
     with pytest.raises(ValueError, match='inventory'):
         validate_terminal_custody(cfg=cfg,candidate={'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id},plan=plan_doc,data=data)
+
+
+def test_capture_binds_launcher_and_guard(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    import capture_natural_terminal_custody as capture_module
+
+    def put(path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(canonical(value))
+        return {'path': str(path), 'sha256': digest(path.read_bytes())}
+
+    plan = _plan()
+    data = tmp_path/'data'; data.mkdir()
+    locks = tmp_path/'mapped-locks'; locks.mkdir()
+    (locks/'generation.guard').write_bytes(b'')
+    instance = {'instance_id':'one', 'host':'127.0.0.1', 'port':8200}
+    receipt = {'deployment':{'instances':[instance]}}
+    plan_pin = put(tmp_path/'plan.json', {'execution_plan':asdict(plan)})
+    runtime_pin = put(tmp_path/'runtime.json', receipt)
+    session_pin = put(tmp_path/'session.json', {'session_id':'session',
+        'identity':{'runtime_receipt_sha256':runtime_pin['sha256']}, 'deployment_instance_ids':['one']})
+    container_id = 'a'*64
+    command = ['/python','/run.py','--data','/logical']
+    launch = {'argv':command, 'environment':{'SAEA_OBSERVABILITY_RUN_ID':plan.run_id,
+        'SAEA_OBSERVABILITY_ATTEMPT_ID':plan.attempt_id}, 'generation_lease':{'lock_directory':str(locks)},
+        'mounts':[{'source':str(locks),'target':'/logical/locks','readonly':False}]}
+    launch_pin = put(tmp_path/'launch.json', launch)
+    intent_pin = put(tmp_path/'intent.json', {'config_sha256':launch_pin['sha256']})
+    result_pin = put(tmp_path/'result.json', {'returncode':0,'stdout':container_id+'\n'})
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    identity = {'schema':'saea-natural-producer-pin-v1','plan':plan_pin,'runtime_receipt':runtime_pin,
+        'session':session_pin,'session_id':'session','launch_config':launch_pin,'launch_intent':intent_pin,
+        'launch_result':result_pin,'container_id':container_id,'producer_pid':2147483647,
+        'producer_start_ticks':123,'boot_id':boot,'lock_directory':str(locks),
+        'guard':{'device':(locks/'generation.guard').stat().st_dev,'inode':(locks/'generation.guard').stat().st_ino}}
+    identity['producer_process'] = put(tmp_path/'process.json', {'schema':'saea-producer-process-observation-v1',
+        **{k:identity[k] for k in ('container_id','producer_pid','producer_start_ticks','boot_id','guard')}})
+    identity_path = tmp_path/'identity.json'; identity_pin = put(identity_path, identity)
+    attempt = data/'attempts'/plan.run_id/(plan.attempt_id+'.json')
+    put(attempt, {'state':'ABORTED'})
+    row = {'Id':container_id, 'State':{'Running':False,'Status':'exited','Pid':0},
+           'Config':{'Cmd':command},'Mounts':[{'Source':str(locks),'Destination':'/logical/locks','RW':True}]}
+    monkeypatch.setattr(capture_module.subprocess, 'check_output', lambda _: canonical([row]))
+    monkeypatch.setattr(capture_module, 'inspect_generation', lambda **_: {'observed_requests':[]})
+    monkeypatch.setattr(capture_module, 'quiescence', lambda _: {'queues':{'8200':{'vllm:num_requests_running':0,
+        'vllm:num_requests_waiting':0}},'established_connections':[],'observed_at':1.0})
+    def run(name):
+        pin = put(identity_path, identity)
+        return capture_module.capture(data=data,identity_path=str(identity_path),identity_sha256=pin['sha256'],
+                                     arm='raw-speech-agent-native-tools',output=tmp_path/name,repo=tmp_path)
+    assert run('observation.json')['guard']['inode'] == (locks/'generation.guard').stat().st_ino
+    row['Id'] = 'b'*64
+    with pytest.raises(ValueError, match='container command or guard'):
+        run('bad-container.json')
+    row['Id'] = container_id
+    identity['producer_pid'] = 0
+    with pytest.raises(ValueError, match='process identity'):
+        run('bad-pid.json')
+    identity['producer_pid'] = 2147483647
+    identity['lock_directory'] = str(tmp_path/'wrong-locks')
+    with pytest.raises(ValueError, match='guard mapping'):
+        run('bad-guard.json')
+    assert not (tmp_path/'bad-container.json').exists()
+    assert not (tmp_path/'bad-pid.json').exists()
+    assert not (tmp_path/'bad-guard.json').exists()
+
+
+
+def test_layered_ancestor_reachability():
+    from checkpoint_terminal_custody import validate_ancestry
+    validate_ancestry({'new': {'middle', 'old'}, 'middle': {'old'}, 'old': set()}, 'new')
+    with pytest.raises(ValueError, match='candidate root'):
+        validate_ancestry({'old': set()}, 'missing')
+    with pytest.raises(ValueError, match='reachable'):
+        validate_ancestry({'new': set(), 'old': set()}, 'new')
+    with pytest.raises(ValueError, match='cyclic'):
+        validate_ancestry({'new': {'old'}, 'old': {'new'}}, 'new')

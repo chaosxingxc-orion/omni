@@ -64,6 +64,12 @@ def inspect_generation(*, data_root, plan, arm, source_root=None):
             or type(seconds) not in (int, float) or not math.isfinite(seconds)
             or not math.isclose(seconds, math.fsum(audio), rel_tol=1e-12, abs_tol=1e-9)):
         raise ValueError('generation attempt and journal usage differ')
+    if calls > plan.planned_model_calls or seconds > plan.planned_speech_audio_seconds:
+        raise ValueError('generation actual exceeds authenticated plan budget')
+    gpu_seconds = actual.get('gpu_seconds', 0.0)
+    if (type(gpu_seconds) not in (int, float) or not math.isfinite(gpu_seconds)
+            or gpu_seconds < 0 or gpu_seconds > plan.planned_gpu_hours * 3600):
+        raise ValueError('generation GPU actual exceeds authenticated plan budget')
     return {'run_id': plan.run_id, 'attempt_id': plan.attempt_id,
             'observed_requests': sorted(seen), 'actual': actual}
 
@@ -75,6 +81,26 @@ def inspect_checkpoint(*, path, sha256, plan):
         if document.header.get(field) != getattr(plan, field):
             raise ValueError('checkpoint header differs from predecessor ' + field)
     return document
+
+
+def validate_ancestry(graph, root):
+    if root not in graph:
+        raise ValueError('candidate root missing from ancestor declarations')
+    visited, visiting = set(), set()
+    def visit(node):
+        if node in visiting:
+            raise ValueError('cyclic checkpoint ancestry')
+        if node not in graph:
+            raise ValueError('ancestor declaration omitted')
+        if node not in visited:
+            visiting.add(node)
+            for parent in graph[node]:
+                visit(parent)
+            visiting.remove(node)
+            visited.add(node)
+    visit(root)
+    if visited != set(graph):
+        raise ValueError('ancestor is not reachable from candidate root')
 
 
 
@@ -191,7 +217,7 @@ def inspect_fit(*, journal, prepared_root, logical_prepared_root, fit_plan,
                   else 'capacity_rejected_missing_custody')
         if custody is not None:
             payload, receipt = custody['payload'], custody['receipt']
-            expected_inputs = {**custody['inputs'], 'native_contact': native, 'fit_plan': asdict(fit_plan)}
+            custody_inputs = {**custody['inputs'], 'native_contact': native, 'fit_plan': asdict(fit_plan)}
             measured = custody['measured_prompt_tokens']
             if (receipt.get('sha256') != digest(artifact.read_bytes())
                     or receipt.get('contact_class') != 'tokenizer'
@@ -199,7 +225,7 @@ def inspect_fit(*, journal, prepared_root, logical_prepared_root, fit_plan,
                     or receipt.get('contact_identity_sha256') != identity
                     or custody.get('endpoint_journal_sha256') != digest(endpoint.read_bytes())
                     or custody.get('session_identity') != session_identity
-                    or inputs != expected_inputs or logical_contact(payload) != {'sample_id': sample, 'agent_contact_id': contact}
+                    or inputs != custody_inputs or logical_contact(payload) != {'sample_id': sample, 'agent_contact_id': contact}
                     or inputs['sources']['boundary_sha256'] != boundary_identity((payload,))
                     or output.get('boundary_sha256') != boundary_identity((payload,))
                     or native.get('raw_speech_query') != payload.get('raw_speech_query')
@@ -214,8 +240,8 @@ def inspect_fit(*, journal, prepared_root, logical_prepared_root, fit_plan,
         raise ValueError('FIT sample contact limit exceeded')
     if sorted(sequences) != list(range(1, len(sequences) + 1)) or len(sequences) > fit_plan.planned_model_calls:
         raise ValueError('FIT sequence gap, duplicate or budget exceeded')
-    return {'endpoint_calls': len(sequences), 'contacts': results,
-            'missing_custody': sum(x['status'] != 'success_recoverable' for x in results)}
+    return {'endpoint_calls': len(sequences), 'fit_run_id': fit_plan.run_id, 'fit_attempt_id': fit_plan.attempt_id,
+            'contacts': results, 'missing_custody': sum(x['status'] != 'success_recoverable' for x in results)}
 
 
 
@@ -261,7 +287,7 @@ def inventory_snapshot(inventory):
     return result
 
 
-def inspect_settlement(*, reconciliation, lease, attempt, observed):
+def inspect_settlement(*, reconciliation, lease, attempt, observed, ports=None):
     """Check the native stale-lease settlement receipt against preserved bytes."""
     rec = json.loads(_pinned(reconciliation))
     blob = _pinned(lease)
@@ -278,16 +304,77 @@ def inspect_settlement(*, reconciliation, lease, attempt, observed):
             or sorted(rec.get('observed_requests', [])) != sorted(observed)
             or len(set(rec.get('observed_requests', []))) != len(observed)
             or rec.get('no_model_calls') is not True
-            or not isinstance(quiet.get('time'), (int, float)) or not math.isfinite(quiet['time']) or quiet['time'] <= 0
+            or type(quiet.get('observed_at')) not in (int, float)
+            or not math.isfinite(quiet.get('observed_at'))
+            or quiet['observed_at'] <= 0
             or not isinstance(quiet, dict) or quiet.get('established_connections') != []
             or not isinstance(quiet.get('queues'), dict) or not quiet['queues']):
         raise ValueError('settlement receipt or preserved lease differs')
+    if ports is not None and set(quiet['queues']) != {str(port) for port in ports}:
+        raise ValueError('settlement quiet endpoints differ from deployment')
     for metrics in quiet['queues'].values():
         if (not isinstance(metrics, dict) or set(metrics) != {'vllm:num_requests_running','vllm:num_requests_waiting'}
                 or any(type(v) not in (int, float) or not math.isfinite(v) or v != 0 for v in metrics.values())):
             raise ValueError('settlement queues are not quiet')
     return lock
 
+
+
+def inspect_natural_drain(*, observation, attempt, plan_sha256, attempt_sha256,
+                          observed, runtime_receipt, session, session_sha256=None,
+                          ports=None, runtime_receipt_sha256=None):
+    """Authenticate a producer's normal GenerationLease context exit.
+
+    The absent lease is one fact observed while holding the stable guard; the
+    receipt must also bind the exited producer, boot, attempt, session, quiet
+    endpoints, and the immutable journal/attempt hashes.
+    """
+    doc = json.loads(_pinned(observation))
+    if (doc.get('schema') != 'saea-natural-terminal-observation-v1'
+            or doc.get('mode') != 'natural-drain'
+            or doc.get('run_id') != attempt.get('run_id')
+            or doc.get('attempt_id') != attempt.get('attempt_id')
+            or attempt.get('state') != 'ABORTED'
+            or doc.get('plan_sha256') != plan_sha256
+            or doc.get('attempt_sha256') != attempt_sha256
+            or doc.get('observed_requests') != sorted(observed)
+            or doc.get('session_id') != session.get('session_id')
+            or doc.get('lease_absent_under_guard') is not True
+            or not isinstance(doc.get('boot_id'), str) or not doc['boot_id']
+            or not isinstance(doc.get('producer_pid'), int) or doc['producer_pid'] < 1
+            or not isinstance(doc.get('container'), dict)
+            or not isinstance(doc['container'].get('id'), str)
+            or doc['container'].get('state', {}).get('Running') is not False
+            or doc['container'].get('state', {}).get('Status') != 'exited'
+            or doc['container'].get('state', {}).get('Pid') != 0
+            or not isinstance(doc.get('guard'), dict)
+            or not isinstance(doc['guard'].get('device'), int)
+            or not isinstance(doc['guard'].get('inode'), int)
+            or type(doc.get('producer_start_ticks')) is not int
+            or doc['producer_start_ticks'] < 1
+            or not re.fullmatch('[0-9a-f]{64}', str(doc.get('producer_identity_sha256', '')))
+            or not isinstance(doc.get('quiescence'), dict)):
+        raise ValueError('natural drain evidence identity differs')
+    quiet = doc['quiescence']
+    if ports is not None and set(quiet.get('queues', {})) != {str(p) for p in ports}:
+        raise ValueError('natural drain quiet endpoints differ from deployment')
+    if quiet.get('established_connections') != []:
+        raise ValueError('natural drain has established inference connections')
+    observed_at = quiet.get('observed_at')
+    if type(observed_at) not in (int, float) or not math.isfinite(observed_at) or observed_at <= 0:
+        raise ValueError('natural drain quiet observation is invalid')
+    for metrics in quiet.get('queues', {}).values():
+        if (set(metrics) != {'vllm:num_requests_running', 'vllm:num_requests_waiting'}
+                or any(type(v) not in (int, float) or not math.isfinite(v) or v != 0
+                       for v in metrics.values())):
+            raise ValueError('natural drain serving queue is active or unknown')
+    if session_sha256 is not None and doc.get('session_sha256') != session_sha256:
+        raise ValueError('natural drain session changed')
+    if runtime_receipt_sha256 is None or doc.get('runtime_receipt_sha256') != runtime_receipt_sha256:
+        raise ValueError('natural drain runtime receipt identity is unavailable')
+    return {'mode': 'natural-drain', 'observed_requests': list(observed),
+            'container_id': doc['container']['id'], 'boot_id': doc['boot_id'],
+            'quiescence': quiet}
 
 def validate_terminal_custody(*, cfg, candidate, plan, data):
     """Verify pinned, settled raw-speech predecessor custody without writes.
@@ -338,6 +425,8 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
     validate_bridge_declarations(bridge, declarations)
     bridges = bridge.bridges if isinstance(bridge, MultiCheckpointCompatibility) else {declarations[0].attempt_id: bridge}
     expected = {d.attempt_id: d for d in declarations}
+    if candidate['attempt_id'] not in expected:
+        raise ValueError('candidate root missing from ancestor declarations')
     ancestors = index['ancestors']
     if (len(ancestors) != len(expected) or any(not isinstance(a, dict) for a in ancestors)
             or {a.get('attempt_id') for a in ancestors} != set(expected)):
@@ -345,9 +434,18 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
     roots = {str(Path(x['root'])) for x in index['inventory']}
     results, graph = [], {}
     for a in ancestors:
-        if set(a) != {'attempt_id','plan','checkpoint','generation_root','prepared_root',
-                      'logical_prepared_root','roster','bridge_key','reconciliation','lease'}:
+        allowed = {'attempt_id','plan','checkpoint','generation_root','prepared_root',
+                   'logical_prepared_root','roster','bridge_key','reconciliation','lease','terminal_mode','producer_identity'}
+        if set(a) - allowed or not {'attempt_id','plan','checkpoint','generation_root','prepared_root',
+                      'logical_prepared_root','roster','bridge_key','reconciliation'} <= set(a):
             raise ValueError('invalid ancestor fields')
+        mode = a.get('terminal_mode', 'stale-lease')
+        if mode not in ('stale-lease', 'natural-drain'):
+            raise ValueError('unknown terminal evidence mode')
+        if mode == 'stale-lease' and ('lease' not in a):
+            raise ValueError('stale lease evidence required')
+        if mode == 'natural-drain' and a.get('lease') != {'absent': True}:
+            raise ValueError('natural drain must explicitly declare absent lease')
         aid = a['attempt_id']
         if a['bridge_key'] != aid or not isinstance(bridges[aid], ImageReleaseCompatibility):
             raise ValueError('authenticated image release bridge required')
@@ -378,6 +476,10 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
                 or candidate.get('composed_config_hash', composed.config_hash) != composed.config_hash):
             raise ValueError('candidate science identity differs')
         values = composed.values
+        budget = old_docs['experiment'].get('execution_plan', {})
+        for field in ('execution_profile', 'split_role', 'planned_model_calls', 'planned_speech_audio_seconds', 'planned_gpu_hours'):
+            if budget.get(field) != getattr(source, field):
+                raise ValueError('registered plan budget differs from authenticated experiment: ' + field)
         cells = old_docs['experiment']['cells']
         if len(cells) != 1 or cells[0].get('run_id') != source.run_id or cells[0].get('attempt_id') != aid:
             raise ValueError('authenticated predecessor cell differs')
@@ -425,9 +527,38 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
             raise ValueError('checkpoint is outside mapped attempt directory')
         observed = inspect_generation(data_root=generation_root, plan=source, arm=values['arm'], source_root=cfg['repo'])
         attempt = json.loads(attempt_path.read_bytes())
-        evidence_blob(a['reconciliation']); evidence_blob(a['lease'])
-        lease = inspect_settlement(reconciliation=a['reconciliation'], lease=a['lease'], attempt=attempt,
-                                   observed=observed['observed_requests'])
+        evidence_blob(a['reconciliation'])
+        if mode == 'stale-lease':
+            evidence_blob(a['lease'])
+            lease = inspect_settlement(reconciliation=a['reconciliation'], lease=a['lease'], attempt=attempt,
+                                       observed=observed['observed_requests'])
+        else:
+            raise ValueError('natural drain producer process provenance is not independently authenticated')
+            observation = json.loads(evidence_blob(a['reconciliation']))
+            producer = json.loads(evidence_blob(a['producer_identity']))
+            if (observation.get('producer_identity_sha256') != a['producer_identity']['sha256']
+                    or producer.get('schema') != 'saea-natural-producer-pin-v1'
+                    or producer.get('plan') != a['plan']
+                    or producer.get('container_id') != observation.get('container', {}).get('id')
+                    or producer.get('producer_pid') != observation.get('producer_pid')
+                    or producer.get('producer_start_ticks') != observation.get('producer_start_ticks')
+                    or producer.get('boot_id') != observation.get('boot_id')
+                    or producer.get('guard') != observation.get('guard')
+                    or producer.get('session_id') != observation.get('session_id')
+                    or producer.get('session', {}).get('sha256') != observation.get('session_sha256')):
+                raise ValueError('natural drain producer pin differs')
+            session_doc = json.loads(evidence_blob(producer['session']))
+            if (session_doc.get('session_id') != producer['session_id']
+                    or session_doc.get('identity', {}).get('runtime_receipt_sha256') != observation.get('runtime_receipt_sha256')):
+                raise ValueError('natural drain pinned session differs')
+            lease = inspect_natural_drain(observation=a['reconciliation'], attempt=attempt,
+                plan_sha256=hashlib.sha256(evidence_blob(a['plan'])).hexdigest(),
+                attempt_sha256=hashlib.sha256(attempt_path.read_bytes()).hexdigest(),
+                observed=observed['observed_requests'], runtime_receipt={},
+                session={'session_id': observation.get('session_id')}, ports=None,
+                session_sha256=observation.get('session_sha256'),
+                runtime_receipt_sha256=observation.get('runtime_receipt_sha256'))
+            lease['session_id'] = producer['session_id']
         custody_files = sorted(journal.root.glob('*.fit.json'))
         if not custody_files:
             raise ValueError('FIT session identity cannot be authenticated without custody')
@@ -452,6 +583,23 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
             receipt_path=runtime_pins[0]['path'], host=session['host'], port=session['port'])
         if reconstructed != session:
             raise ValueError('FIT serving identity differs from authenticated receipt')
+        instances = runtime_receipt['deployment']['instances']
+        ports = [i['port'] for i in instances]
+        if len(set(ports)) != len(ports) or any(type(p) is not int or not 0 < p < 65536 for p in ports):
+            raise ValueError('invalid deployment endpoints')
+        if mode == 'stale-lease':
+            inspect_settlement(reconciliation=a['reconciliation'], lease=a['lease'], attempt=attempt,
+                               observed=observed['observed_requests'], ports=ports)
+        else:
+            ndoc = json.loads(_pinned(a['reconciliation']))
+            if set(ndoc['quiescence'].get('queues', {})) != {str(p) for p in ports}:
+                raise ValueError('natural drain quiet endpoints differ from deployment')
+            if ndoc.get('runtime_receipt_sha256') != hashlib.sha256(runtime_blob).hexdigest():
+                raise ValueError('natural drain runtime receipt differs')
+            if producer['runtime_receipt']['sha256'] != hashlib.sha256(runtime_blob).hexdigest():
+                raise ValueError('natural drain producer runtime pin differs')
+            if session_doc.get('deployment_instance_ids') != [i['instance_id'] for i in instances]:
+                raise ValueError('natural drain session deployment differs')
         implementation = {'runtime':'core/flight/runtime.py','transport':'core/model/transport.py',
             'preparation_fit':'core/preparation_fit.py','preparation':'core/preparation.py','config':'core/config.py',
             'runtime_view':'rails/adapters/runtime_view.py','core_client':'rails/core_client.py',
@@ -460,22 +608,62 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
         wanted = {k:hashlib.sha256(files[prefix+v]).hexdigest() for k,v in implementation.items()}
         if inputs['sources']['implementation'] != wanted:
             raise ValueError('FIT implementation differs from authenticated source')
+        expected_fit_inputs = artifact_inputs(config=values, split_identity_hash=source.split_identity_hash,
+            sources={'boundary_sha256': inputs['sources']['boundary_sha256'],
+                     'required_identity': session, 'runtime_receipt': runtime_receipt,
+                     'implementation': inputs['sources']['implementation']})
         fit = inspect_fit(journal=journal, prepared_root=a['prepared_root'], logical_prepared_root=a['logical_prepared_root'],
                           fit_plan=fit_plan, session_identity=session, max_contacts=program['max_contacts'], roster=ids,
-                          expected_inputs=inputs, session_id=lease['session_id'])
-        if fit['missing_custody']:
-            raise ValueError('FIT returned but missing custody: not recoverable')
+                          expected_inputs=expected_fit_inputs, session_id=lease.get('session_id'))
+        from speech_aware_evidence_acquisition.core.contact_journal import comparable_request, canonical as contact_canonical, logical_contact
+        fitted = {}
+        for fit_path in custody_files:
+            fit_doc = json.loads(fit_path.read_bytes())
+            p = fit_doc['payload']
+            identity = logical_contact(p)
+            fitted.setdefault((identity['sample_id'], identity['agent_contact_id']), []).append(contact_canonical(comparable_request(p)))
+        for intent_path in journal.root.glob('*.intent.json'):
+            intent = json.loads(intent_path.read_bytes())
+            payload = intent['payload']
+            key = (intent['sample_id'], intent['agent_contact_id'])
+            if contact_canonical(comparable_request(payload)) not in fitted.get(key, []):
+                raise ValueError('observed generation lacks matching successful FIT')
+        for row in doc.rows:
+            if row.sample_id not in ids:
+                raise ValueError('checkpoint sample outside registered roster')
+            if row.keep_defect() is None:
+                requests, responses = {}, {}
+                for line in row.trace_lines:
+                    record = json.loads(line)
+                    channel, record_id, payload = record['channel'], record['record_id'], record['payload']
+                    if channel == 'MODEL_REQUEST' and record_id.endswith('/request'):
+                        rid = record_id[:-len('/request')]
+                        if rid in requests:
+                            raise ValueError('checkpoint trace duplicate request')
+                        requests[rid] = payload
+                    elif channel == 'MODEL_RESPONSE' and record_id.endswith('/response'):
+                        rid = record_id[:-len('/response')]
+                        if rid in responses:
+                            raise ValueError('checkpoint trace duplicate response')
+                        responses[rid] = payload
+                if set(requests) != set(responses):
+                    raise ValueError('checkpoint trace request/response mismatch')
+                for rid, request in requests.items():
+                    contact = journal.inspect(rid)
+                    if (contact['state'] != 'observed'
+                            or contact['intent']['sample_id'] != row.sample_id
+                            or request.get('payload') != contact['intent']['payload']
+                            or request.get('payload_sha256') != contact['intent']['request_sha256']
+                            or responses[rid].get('response_sha256') != contact['response']['response_sha256']):
+                        raise ValueError('checkpoint trace differs from observed journal')
         results.append({'generation': observed, 'fit':fit, 'checkpoint_sha256':doc.sha256,
-                        'checkpoint_complete_rows':doc.complete_rows, 'lease_session_id':lease['session_id']})
-    visited, visiting = set(), set()
-    def visit(node):
-        if node in visiting:
-            raise ValueError('cyclic checkpoint ancestry')
-        if node not in visited:
-            visiting.add(node)
-            for parent in graph[node]: visit(parent)
-            visiting.remove(node); visited.add(node)
-    for node in graph: visit(node)
+                        'checkpoint_complete_rows':doc.complete_rows, 'lease_session_id':lease.get('session_id')})
+    validate_ancestry(graph, candidate['attempt_id'])
+    ledger_roots = {str(Path(a['generation_root']).resolve()) for a in ancestors}
+    if len(ledger_roots) != 1:
+        raise ValueError('same-run attempts require one shared actual ledger')
+    ledger = AttemptStore(Path(next(iter(ledger_roots))) / 'attempts')
+    total_calls, total_audio, total_gpu = ledger._sum_actual_for_run(candidate['run_id'])
     if inventory_snapshot(index['inventory']) != before:
         raise ValueError('inventory changed during audit')
     for pin in evidence: _pinned(pin)
@@ -483,4 +671,8 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
             'generation_calls':sum(x['generation']['actual']['calls'] for x in results),
             'generation_audio_seconds':math.fsum(x['generation']['actual']['audio_seconds'] for x in results),
             'fit_endpoint_calls':sum(x['fit']['endpoint_calls'] for x in results),
+            'costs': [{'run_id': x['generation']['run_id'], 'attempt_id': x['generation']['attempt_id'],
+                       'attempt': x['generation']['actual'],
+                       'fit': {'run_id': x['fit'].get('fit_run_id'), 'endpoint_calls': x['fit']['endpoint_calls']}} for x in results],
+            'same_run_accumulated': {'calls': total_calls, 'audio_seconds': total_audio, 'gpu_seconds': total_gpu},
             'activation_authorized':False, 'requires_live_guard_and_deployment_check':True}
