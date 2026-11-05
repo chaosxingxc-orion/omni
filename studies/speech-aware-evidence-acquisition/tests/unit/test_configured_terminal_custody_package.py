@@ -177,10 +177,13 @@ def test_full_terminal_fixture(tmp_path):
     names = {'model':'m','dataset':'d','baseline':'b','experiment':'e'}
     model = {'transport':'vllm', 'server_args':PROTOCOL_ARGS, 'model_materialization_root':str(world.materialization_root),
              'runtime_receipt':'receipts/runtime-vllm.json'}
-    base = {'arm':arm, 'policy':'phase-native-intent-slot-batched-v1',
+    supply_path = data/'supply.json'
+    supply_path.write_bytes(canonical({'output': {'items': [sample, sample2]}}))
+    supply_pin = {'relpath': 'supply.json', 'sha256': digest(supply_path.read_bytes())}
+    base = {'prepared_phase_supply': supply_pin, 'arm':arm, 'policy':'phase-native-intent-slot-batched-v1',
             'native_contact_fit':{'run_id':'SAEA-FIT-UNIT-TEST','attempt_id':'fit-v1','contact_cap':6}}
     source_plan = _plan(split_identity_hash=split)
-    exp = {'cells':[{'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id}],
+    exp = {'cells':[{'cell_id':'fixture', 'model_fragment':'m', 'dataset_fragment':'d', 'baseline_fragment':'b', 'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id}],
            'execution_plan':{k:getattr(source_plan,k) for k in ('execution_profile','split_role','planned_model_calls','planned_speech_audio_seconds','planned_gpu_hours')}}
     docs = {'model':model,'dataset':{'fixture_dataset':'test'},'baseline':base,'experiment':exp}
     def put(path, value):
@@ -309,7 +312,7 @@ def test_full_terminal_fixture(tmp_path):
         'prepared_root':str(fit_root),'logical_prepared_root':str(world.materialization_root/'prepared'/fit_plan.run_id/fit_plan.attempt_id),'roster':pin(roster_path),'bridge_key':source_plan.attempt_id,
         'reconciliation':pin(reconciliation),'lease':pin(lock_path)}
     index = tmp_path/'index.json'; put(index,{'schema':'saea-checkpoint-terminal-custody-v1','ancestors':[ancestor],'inventory':inventory})
-    cfg = {'repo':str(source),'target':{'attempt_id':'next'},'terminal':{'resume_from':{'attempt_id':source_plan.attempt_id,
+    cfg = {'repo':str(source),'target':{'attempt_id':'next','fit_run_id':'SAEA-FIT-NEXT','fit_attempt_id':'fit-next'},'terminal':{'resume_from':{'attempt_id':source_plan.attempt_id,
            'checkpoint_sha256':digest(checkpoint.read_bytes())},'bridge':bridge,'evidence':[pin(index),pin(plan_path),pin(checkpoint),
            pin(roster_path),pin(reconciliation),pin(lock_path),pin(receipt_path)]}}
     result = validate_terminal_custody(cfg=cfg,candidate={'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id},plan=plan_doc,data=data)
@@ -524,25 +527,69 @@ def test_full_terminal_fixture(tmp_path):
     assert natural_result['ancestors'][0]['lease_session_id'] == 'session'
     import configured_terminal_custody_package as package
     def package_config(tag, cfg0, ancestors0, candidate0, plan0):
+        candidate0 = {**candidate0, 'experiment':names['experiment'], 'baseline':names['baseline'],
+            'model_fragment':names['model'], 'dataset':{'relpath':'configs/dataset/d.json'},
+            'fit_run_id': ('SAEA-FIT-UNIT-TEST-SECOND' if tag == 'multi' else 'SAEA-FIT-UNIT-TEST'),
+            'fit_attempt_id': ('fit-v2' if tag == 'multi' else 'fit-v1'),
+            'protocol_hash':plan0['execution_plan']['protocol_hash'], 'composed_config_hash':plan0['composed_config_hash'],
+            'split_identity_hash':split, 'cell':names['experiment'], 'decision_relpath':'coordination/old.json',
+            'scientific_baseline_sha256':digest(canonical(base)), 'service_session':'session',
+            'execution':{'admitted_level':1}, 'job_config':{'execution':{'admitted_level':1}}}
         candidate_path = tmp_path/(tag+'-candidate.json'); put(candidate_path, candidate0)
         plan_input = tmp_path/(tag+'-plan-input.json'); put(plan_input, plan0)
         bridge_path = tmp_path/(tag+'-bridge.json'); put(bridge_path, cfg0['terminal']['bridge'])
+        candidate_rel = 'docs/readiness/'+names['experiment']+'/candidate.json'
+        plan_rel = 'docs/readiness/'+names['experiment']+'/generation-plan-registered-v1.json'
+        assets = {candidate_rel:pin(candidate_path), plan_rel:pin(plan_input)}
+        active_docs = docs2 if tag == 'multi' else docs
+        for kind, name in names.items():
+            path = tmp_path/tag/'configs'/kind/(name+'.json'); put(path, active_docs[kind])
+            assets['configs/'+kind+'/'+name+'.json'] = pin(path)
+        manifest_path = tmp_path/(tag+'-manifest.json'); put(manifest_path, {'schema':'saea-experiment-assets-v1','files':assets})
         template_path = tmp_path/(tag+'-template.json')
-        put(template_path, {'mode':'finalize','repo':str(source),'data':str(data), 'target':cfg0['target'], 'candidate':pin(candidate_path), 'plan':pin(plan_input)})
+        put(template_path, {'schema':'saea-checkpoint-successor-compiler-v1','mode':'finalize',
+            'repo':str(source),'data':str(data), 'output':str(tmp_path/(tag+'-compiled')),
+            'assets_manifest':pin(manifest_path), 'target':cfg0['target'],
+            'candidate':{'relpath':candidate_rel,'sha256':pin(candidate_path)['sha256']},
+            'plan':{'relpath':plan_rel,'sha256':pin(plan_input)['sha256']}, 'fragments':names,
+            'dispatch':None, 'width':32, 'supply':{'old':supply_pin,'new':supply_pin}, 'terminal':None,
+            'admission':{'workspace':str(tmp_path/(tag+'-workspace')),'decision_relpath':'coordination/new.json',
+                         'predecessor_decision':{'relpath':'coordination/old.json','sha256':digest(b'fixture decision')}}})
         return {'schema':'saea-terminal-custody-package-config-v1','repo':str(source),'data':str(data),
             'candidate':pin(candidate_path),'plan':pin(plan_input),'target':cfg0['target'],
             'resume_from':cfg0['terminal']['resume_from'],'bridge':pin(bridge_path),'ancestors':copy.deepcopy(ancestors0),
             'evidence':copy.deepcopy(cfg0['terminal']['evidence'][1:]),'output':str(tmp_path/(tag+'-package')),
-            'compiler':{'template':pin(template_path),'registration_relpath':'docs/registration.json','lock':{}}}
+            'compiler':{'template':pin(template_path),'registration_relpath':'docs/registration.json','lock':pin(lock_path)}}
     natural_package = package_config('natural', natural_cfg, natural_index['ancestors'],
         {'run_id':source_plan.run_id,'attempt_id':source_plan.attempt_id}, plan_doc)
     package.build(natural_package)
     assert json.loads((Path(natural_package['output'])/'validation.json').read_bytes())['ancestors'][0]['lease_session_id'] == 'session'
-    # This custody fixture deliberately has only identity fields in its compiler
-    # template. Exercise the unmodified compiler to document that boundary.
-    import configured_checkpoint_successor as compiler
-    with pytest.raises(ValueError, match='exact compiler schema required'):
-        compiler.execute(Path(natural_package['output'])/'compiler-finalize.json')
+    if __import__('os').environ.get('SAEA_TEST_NATIVE_COMPILER') == '1':
+        import configured_checkpoint_successor as compiler
+        compiled = compiler.execute(Path(natural_package['output'])/'compiler-finalize.json')
+        assert compiled['status'] == 'HELD' and compiled['activation_authorized'] is False
+        assert compiled['new_model_calls'] == compiled['new_fit_calls'] == 0
+    bad_template = tmp_path/'incomplete-template.json'
+    put(bad_template, {'mode':'finalize','repo':str(source),'data':str(data), 'target':natural_cfg['target'],
+                       'candidate':{'sha256':natural_package['candidate']['sha256']},
+                       'plan':{'sha256':natural_package['plan']['sha256']}})
+    incomplete = copy.deepcopy(natural_package); incomplete['compiler']['template'] = pin(bad_template)
+    incomplete['output'] = str(tmp_path/'incomplete-package')
+    with pytest.raises(ValueError, match='exact compiler schema'):
+        package.build(incomplete)
+    assert not Path(incomplete['output']).exists()
+    template = json.loads(Path(natural_package['compiler']['template']['path']).read_bytes())
+    for field in ('assets_manifest', 'fragments', 'dispatch', 'width', 'supply', 'admission'):
+        invalid = copy.deepcopy(template); del invalid[field]
+        put(bad_template, invalid); incomplete['compiler']['template'] = pin(bad_template)
+        with pytest.raises(ValueError, match='exact compiler schema'):
+            package.build(incomplete)
+        assert not Path(incomplete['output']).exists()
+    invalid = copy.deepcopy(template); invalid['candidate']['relpath'] = 'docs/missing.json'
+    put(bad_template, invalid); incomplete['compiler']['template'] = pin(bad_template)
+    with pytest.raises(ValueError, match='original source asset differs'):
+        package.build(incomplete)
+    assert not Path(incomplete['output']).exists()
     package.build(natural_package)
     original_fsync = package.fsync_dir
     synced = []
@@ -686,7 +733,7 @@ def test_full_terminal_fixture(tmp_path):
                         for p in root.rglob('*') if p.is_file()}} for root in all_roots]
     multi_index = tmp_path/'multi-index.json'
     put(multi_index,{'schema':'saea-checkpoint-terminal-custody-v1','ancestors':[ancestor,middle_ancestor],'inventory':multi_inventory})
-    multi_cfg = {'repo':str(source),'target':{'attempt_id':'next'},'terminal':{'resume_from':[first_decl,middle_decl],
+    multi_cfg = {'repo':str(source),'target':{'attempt_id':'next','fit_run_id':'SAEA-FIT-NEXT','fit_attempt_id':'fit-next'},'terminal':{'resume_from':[first_decl,middle_decl],
         'bridge':{'schema':'saea-checkpoint-compatibility-v2','successor_attempt_id':'next',
                   'bridges':{source_plan.attempt_id:bridge,middle_id:bridge2}},
         'evidence':[pin(multi_index),pin(plan_path),pin(checkpoint),pin(roster_path),pin(reconciliation),pin(lock_path),
@@ -698,7 +745,7 @@ def test_full_terminal_fixture(tmp_path):
     package.build(multi_package)
     assert json.loads((Path(multi_package['output'])/'validation.json').read_bytes())['generation_calls'] == 2
     package.build(multi_package)
-    conflict = copy.deepcopy(multi_package); conflict['compiler']['lock'] = {'changed': True}
+    conflict = copy.deepcopy(multi_package); conflict['compiler']['registration_relpath'] = 'docs/other-registration.json'
     with pytest.raises(ValueError, match='conflicting'): package.build(conflict)
     bad = copy.deepcopy(multi_package); bad['evidence'].append(bad['evidence'][0])
     with pytest.raises(ValueError, match='duplicate'): package.build(bad)

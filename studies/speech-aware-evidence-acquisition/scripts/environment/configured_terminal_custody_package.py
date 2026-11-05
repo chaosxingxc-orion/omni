@@ -185,6 +185,78 @@ def complete(config):
     return build(package)
 
 
+def validate_compiler_template(cfg):
+    """Check the native compiler's static schema and pinned source references."""
+    import configured_checkpoint_successor as native
+    from speech_aware_evidence_acquisition.rails.dispatch_slot_fill import parse_dispatch_slot_fill
+
+    fields = {'schema', 'mode', 'repo', 'data', 'output', 'assets_manifest', 'candidate',
+              'plan', 'fragments', 'target', 'dispatch', 'width', 'supply', 'terminal', 'admission'}
+    native.require(isinstance(cfg, dict) and set(cfg) == fields and
+                   cfg['schema'] == 'saea-checkpoint-successor-compiler-v1' and
+                   cfg['mode'] == 'finalize', 'exact compiler schema required')
+    repo, data, out = (Path(cfg[k]) for k in ('repo', 'data', 'output'))
+    native.require(all(p.is_absolute() for p in (repo, data, out)) and repo.is_dir() and data.is_dir(), 'absolute existing roots required')
+    native.require(out.parent.is_dir() and not out.parent.is_symlink() and not os.path.lexists(out), 'fresh output required')
+    root = out.parent.resolve() / out.name
+    native.require(not any(root.is_relative_to(p.resolve()) or p.resolve().is_relative_to(root)
+                           for p in (repo, data)), 'output must be isolated from repo and data')
+    fragments, target = cfg['fragments'], cfg['target']
+    for value, keys in ((fragments, {'model', 'dataset', 'baseline', 'experiment'}),
+                        (target, {'attempt_id', 'fit_run_id', 'fit_attempt_id'})):
+        native.require(isinstance(value, dict) and set(value) == keys and
+                       all(isinstance(v, str) and native.NAME.fullmatch(v) for v in value.values()),
+                       'invalid compiler names')
+    native.require(type(cfg['width']) is int and 1 <= cfg['width'] <= 128, 'bounded width required')
+    parse_dispatch_slot_fill({'dispatch': cfg['dispatch']})
+    manifest = native.strict_json(native.read_pin(cfg['assets_manifest']))
+    native.require(isinstance(manifest, dict) and set(manifest) == {'schema', 'files'} and
+                   manifest['schema'] == 'saea-experiment-assets-v1' and
+                   isinstance(manifest['files'], dict), 'invalid assets manifest')
+    assets = {native.logical(name): native.read_pin(pin) for name, pin in manifest['files'].items()}
+    originals = []
+    for name in ('candidate', 'plan'):
+        item = cfg[name]
+        native.require(isinstance(item, dict) and set(item) == {'relpath', 'sha256'}, 'logical source pin required')
+        path = native.logical(item['relpath'])
+        native.require(path in assets and native.digest(assets[path]) == item['sha256'], 'original source asset differs')
+        originals.append(native.strict_json(assets[path]))
+    candidate, plan = originals
+    for kind, name in fragments.items():
+        native.require('configs/' + kind + '/' + name + '.json' in assets, 'fragment absent from pinned assets')
+    native.require(candidate['experiment'] == fragments['experiment'] and candidate['baseline'] == fragments['baseline'] and
+                   candidate['model_fragment'] == fragments['model'] and candidate['dataset']['relpath'] ==
+                   'configs/dataset/' + fragments['dataset'] + '.json', 'registration fragment differs')
+    source = plan['execution_plan']
+    native.require(all(source[k] == candidate[k] for k in ('run_id', 'attempt_id', 'protocol_hash')) and
+                   plan['composed_config_hash'] == candidate['composed_config_hash'], 'registered plan identity differs')
+    native.require(all(target[k] != candidate[k] for k in target), 'successor identities must be fresh')
+    supply = cfg['supply']
+    native.require(isinstance(supply, dict) and set(supply) == {'old', 'new'}, 'both supply pins required')
+    values = []
+    for pin in supply.values():
+        native.require(isinstance(pin, dict) and set(pin) == {'relpath', 'sha256'} and
+                       isinstance(pin['relpath'], str) and not Path(pin['relpath']).is_absolute() and
+                       '..' not in Path(pin['relpath']).parts, 'invalid supply pin')
+        root = Path(cfg['data']).resolve()
+        path = (root / pin['relpath']).resolve()
+        native.require(path.is_relative_to(root) and path.is_file() and native.digest(path.read_bytes()) == pin['sha256'], 'supply pin differs')
+        values.append(native.strict_json(path.read_bytes())['output'])
+    native.require(values[0] == values[1] and native.strict_json(assets['configs/baseline/' + fragments['baseline'] + '.json'])['prepared_phase_supply'] == supply['old'], 'registered supply differs')
+    admission = cfg['admission']
+    native.require(isinstance(admission, dict) and set(admission) == {'workspace', 'decision_relpath', 'predecessor_decision'}, 'exact external admission inputs required')
+    decision = admission['predecessor_decision']
+    native.require(isinstance(decision, dict) and set(decision) == {'relpath', 'sha256'} and
+                   decision['relpath'] == candidate['decision_relpath'] and isinstance(decision['sha256'], str) and
+                   native.HEX.fullmatch(decision['sha256']), 'predecessor decision differs')
+    native.require(isinstance(admission['workspace'], str) and Path(admission['workspace']).is_absolute() and
+                   not os.path.lexists(admission['workspace']) and
+                   all(not Path(admission['workspace']).resolve().is_relative_to(p.resolve()) and
+                       not p.resolve().is_relative_to(Path(admission['workspace']).resolve()) for p in (repo, data, out)) and
+                   isinstance(admission['decision_relpath'], str) and admission['decision_relpath'].startswith('coordination/') and
+                   '..' not in Path(admission['decision_relpath']).parts and admission['decision_relpath'] != decision['relpath'], 'invalid admission paths')
+
+
 def build(config):
     allowed = {'schema', 'repo', 'data', 'candidate', 'plan', 'target', 'resume_from',
                'bridge', 'ancestors', 'evidence', 'output', 'compiler'}
@@ -233,6 +305,13 @@ def build(config):
     index = {'schema': 'saea-checkpoint-terminal-custody-v1', 'ancestors': ancestors, 'inventory': before}
     if compiler.get('mode') != 'finalize' or compiler.get('repo') != config['repo'] or compiler.get('data') != config['data'] or compiler.get('target') != config['target'] or compiler.get('candidate', {}).get('sha256') != config['candidate']['sha256'] or compiler.get('plan', {}).get('sha256') != config['plan']['sha256']:
         raise ValueError('compiler template identity differs')
+    validate_compiler_template(compiler)
+    import configured_checkpoint_successor as native
+    native.logical(config['compiler']['registration_relpath'])
+    manifest = native.strict_json(native.read_pin(compiler['assets_manifest']))
+    native.require(config['compiler']['registration_relpath'] not in manifest['files'],
+                   'predecessor registration path already exists')
+    _pinned(config['compiler']['lock'])
     stage = Path(tempfile.mkdtemp(prefix='.' + output.name + '.staging-', dir=output.parent))
     try:
         index_bytes = encode(index)
