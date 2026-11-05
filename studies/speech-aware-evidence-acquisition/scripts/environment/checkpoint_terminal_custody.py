@@ -728,6 +728,7 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
                             source_contact = delivery.final_contact
                             source_id = source_contact['request_id']
                             if source_id not in requests or any(source_contact.get(k) != v for k, v in {
+                                    'agent_contact_id':logical_contact(requests[source_id]['payload'])['agent_contact_id'],
                                     'request_sha256':requests[source_id]['payload_sha256'],
                                     'response_sha256':responses[source_id]['response_sha256'],
                                     'response_text_sha256':responses[source_id]['response_text_sha256']}.items()):

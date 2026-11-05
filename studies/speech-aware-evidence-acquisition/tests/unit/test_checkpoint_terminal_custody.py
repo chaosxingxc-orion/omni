@@ -372,7 +372,8 @@ def test_full_terminal_fixture(tmp_path):
     checkpoint.write_bytes(checkpoint_blob)
     ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
     cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint_blob); reseal()
-    from speech_aware_evidence_acquisition.core.delivery import native_abstention_records, native_context_abstention_records
+    from speech_aware_evidence_acquisition.core.delivery import (native_abstention_records, native_context_abstention_records,
+        native_seal_refusal_abstention_records)
     contact = {'agent_contact_id':contact1,'request_id':'request','request_sha256':digest(canonical(payload)),
                'response_sha256':digest(response_bytes),'response_text_sha256':digest(b'fixture response')}
     finite_receipt = {'role_visits':[],'planner_routes':[],
@@ -380,18 +381,34 @@ def test_full_terminal_fixture(tmp_path):
         'terminal_disposition':{'reason':'finite_completion','finish_reason':'length','role_id':'perception',
             'stage':'perception','revision_count':0,'planner_accepted':False,'rejected_contact':contact},
         'abstention_receipt':{'source_contact':contact}}
+    seal_receipt = copy.deepcopy(finite_receipt)
+    seal_receipt['terminal_disposition'].pop('finish_reason')
+    seal_receipt['terminal_disposition']['reason'] = 'seal_refusal'
+    seal_receipt['terminal_disposition']['seal_refusal'] = {'error_class':'RailsRunnerError',
+        'message':'cited-answer contract refused: intent citations must be unique non-blank ids'}
     context_disposition = {'reason':'context_compaction','role_id':'perception','stage':'perception','revision_count':0,
         'planner_accepted':False,'compaction_pass':1,'dropped_identifiers':[],'tokens_before':120,
         'tokens_after':110,'limit_tokens':100,'source':'dispatch-budget','server_message':None}
     context_receipt = {'role_visits':[],'planner_routes':[],
         'interrupted_role':{'role_id':'perception','stage':'perception'},'terminal_disposition':context_disposition,
         'abstention_receipt':{'source_contact':None,'reason':'context_compaction','source':'dispatch-budget'}}
-    for kind in ('finite', 'context'):
+    for kind, forged in (('finite', False), ('finite', True), ('seal', False), ('seal', True), ('context', False)):
         checkpoint.unlink()
         fallback = RowCheckpointWriter(checkpoint.parent,source_plan.run_id,source_plan.attempt_id,identity=header)
-        if kind == 'finite':
-            derived = native_abstention_records(sample_id=sample,source_contact=contact,finish_reason='length')
-            receipt = finite_receipt
+        if kind in ('finite', 'seal'):
+            receipt = copy.deepcopy(finite_receipt if kind == 'finite' else seal_receipt)
+            if forged:
+                for copy_contact in (receipt['interrupted_role']['execution_receipt']['contacts'][0],
+                                     receipt['interrupted_role']['execution_receipt']['final_contact'],
+                                     receipt['terminal_disposition']['rejected_contact'],
+                                     receipt['abstention_receipt']['source_contact']):
+                    copy_contact['agent_contact_id'] = 'forged-contact'
+            source_contact = receipt['abstention_receipt']['source_contact']
+            if kind == 'finite':
+                derived = native_abstention_records(sample_id=sample,source_contact=source_contact,finish_reason='length')
+            else:
+                derived = native_seal_refusal_abstention_records(sample_id=sample,source_contact=source_contact,
+                    seal_refusal=receipt['terminal_disposition']['seal_refusal'])
             trace = [{'channel':'MODEL_REQUEST','record_id':'request/request',
                       'payload':{'payload':payload,'payload_sha256':digest(canonical(payload))}},
                      {'channel':'MODEL_RESPONSE','record_id':'request/response','payload':dict(response_trace)}]
@@ -407,9 +424,14 @@ def test_full_terminal_fixture(tmp_path):
         fallback.close()
         ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
         cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint.read_bytes()); reseal()
-        classified = audit()['ancestors'][0]
-        assert classified['checkpoint_complete_rows'] == 1 and classified['checkpoint_native_keepable_rows'] == 1
-        assert classified['checkpoint_incomplete_rows'] == {}
+        if forged:
+            with pytest.raises(ValueError, match='checkpoint derived output identity differs') as exc:
+                audit()
+            assert str(exc.value.__cause__) == 'abstention source differs from observed journal'
+        else:
+            classified = audit()['ancestors'][0]
+            assert classified['checkpoint_complete_rows'] == 1 and classified['checkpoint_native_keepable_rows'] == 1
+            assert classified['checkpoint_incomplete_rows'] == {}
     checkpoint.write_bytes(checkpoint_blob)
     ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
     cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint_blob); reseal()
