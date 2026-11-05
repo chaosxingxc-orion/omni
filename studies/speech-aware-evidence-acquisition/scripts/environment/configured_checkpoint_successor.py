@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Build a non-admitted, immutable checkpoint-successor preparation bundle.
-
-This first stage never reads a live ledger or invents terminal checkpoint pins.
-Finalization is deliberately refused until the native terminal custody verifier
-can prove the complete generation and FIT histories.
-"""
+"""Compile held checkpoint successors after an independent terminal custody audit."""
 import argparse
 import copy
 import ctypes
@@ -15,11 +10,14 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+from contextlib import contextmanager
 
 ROOT = Path(__file__).resolve().parents[2]
 import sys
 sys.path.insert(0, str(ROOT / 'src'))
 from speech_aware_evidence_acquisition.core.atomic_file import publish_new
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from checkpoint_terminal_custody import validate_terminal_custody
 
 HEX = re.compile(r'[0-9a-f]{64}\Z')
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*\Z')
@@ -84,6 +82,101 @@ def _publish_directory(source, destination):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def asset_environment(manifest):
+    keys = ('SAEA_EXPERIMENT_MANIFEST', 'SAEA_EXPERIMENT_MANIFEST_SHA256',
+            'SAEA_EXPERIMENT_WORKSPACE', 'SAEA_EXPERIMENT_WORKSPACE_MANIFEST',
+            'SAEA_EXPERIMENT_WORKSPACE_SHA256', 'SAEA_ADMITTED_LEVEL', 'SAEA_DEPLOYMENT_PROFILE')
+    previous = {key: os.environ.get(key) for key in keys}
+    try:
+        for key in keys:
+            os.environ.pop(key, None)
+        os.environ['SAEA_EXPERIMENT_MANIFEST'] = str(manifest)
+        os.environ['SAEA_EXPERIMENT_MANIFEST_SHA256'] = digest(manifest.read_bytes())
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def finalize(cfg, assets, candidate, plan, repo, data, out):
+    terminal = cfg['terminal']
+    require(isinstance(terminal, dict) and set(terminal) == {
+        'evidence', 'resume_from', 'bridge', 'registration_relpath', 'lock'},
+        'exact terminal configuration required')
+    require(isinstance(terminal['evidence'], list) and terminal['evidence'], 'terminal evidence pins required')
+    for pin in terminal['evidence']:
+        read_pin(pin)
+    read_pin(terminal['lock'])
+    registration = logical(terminal['registration_relpath'])
+    require(registration not in assets, 'predecessor registration path already exists')
+    # This independent gate must establish actual terminal custody; it is not a
+    # count check or an admission decision. Fail closed until implemented.
+    validate_terminal_custody(cfg=cfg, candidate=candidate, plan=plan, data=data)
+    names = cfg['fragments']
+    fragments = {kind: strict_json(assets['configs/' + kind + '/' + name + '.json'])
+                 for kind, name in names.items()}
+    original_blob = assets[cfg['candidate']['relpath']]
+    baseline, experiment, successor = build_successor_documents(
+        original=candidate, plan=plan, fragments=fragments, target=cfg['target'],
+        dispatch=cfg['dispatch'], width=cfg['width'], supply=cfg['supply']['new'],
+        declarations=terminal['resume_from'], bridge=terminal['bridge'],
+        registration_relpath=registration, registration_sha256=digest(original_blob), data=data)
+    files = dict(assets)
+    files[registration] = original_blob
+    files[cfg['candidate']['relpath']] = encode(successor)
+    files['configs/baseline/' + names['baseline'] + '.json'] = encode(baseline)
+    files['configs/experiment/' + names['experiment'] + '.json'] = encode(experiment)
+    require(files[cfg['plan']['relpath']] == assets[cfg['plan']['relpath']], 'original plan changed')
+    temp = Path(tempfile.mkdtemp(prefix='.' + out.name + '.', dir=out.parent))
+    try:
+        os.chmod(temp, 0o700)
+        for name, blob in sorted(files.items()):
+            path = temp / logical(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            publish_new(path, blob)
+        def manifest(root):
+            return {'schema': 'saea-experiment-assets-v1', 'files': {
+                name: {'path': str(root / name), 'sha256': digest(blob)}
+                for name, blob in sorted(files.items())}}
+        temporary_manifest = temp / '.validation-manifest.json'
+        publish_new(temporary_manifest, encode(manifest(temp)))
+        sys.path.insert(0, str(ROOT / 'scripts' / 'analysis'))
+        from registered_workload import validate_workload, assert_execution_binding
+        from speech_aware_evidence_acquisition.core.flight.campaign import load_campaign_cells
+        from speech_aware_evidence_acquisition.core.flight.factory import build_flight_runtime
+        with asset_environment(temporary_manifest):
+            rows = validate_workload(repo, data, names['experiment'], successor)
+            assert_execution_binding(successor, {'SAEA_ADMITTED_LEVEL': str(cfg['width']),
+                                     'SAEA_DEPLOYMENT_PROFILE': successor['profile']}, repo=repo)
+            cell, = load_campaign_cells(repo, names['experiment'])
+            with tempfile.TemporaryDirectory(prefix='saea-successor-runtime-') as runtime:
+                build_flight_runtime(repo, data, **names, run_id=cell.run_id, attempt_id=cell.attempt_id,
+                    runtime_root=Path(runtime), lock_path=Path(terminal['lock']['path']),
+                    resume_from=cell.resume_from, checkpoint_compatibility=cell.checkpoint_compatibility)
+        temporary_manifest.unlink()
+        final_manifest = encode(manifest(out))
+        publish_new(temp / 'assets.json', final_manifest)
+        publish_new(temp / 'pin-index.json', encode({'schema':'saea-checkpoint-successor-pin-index-v1',
+            'assets_manifest': {'path': str(out / 'assets.json'), 'sha256': digest(final_manifest)},
+            'assets': manifest(out)['files'], 'activation_authorized': False}))
+        for directory in sorted((p for p in temp.rglob('*') if p.is_dir()), reverse=True):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
+        fd = os.open(temp, os.O_RDONLY | os.O_DIRECTORY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+        _publish_directory(temp, out)
+        return {'status':'HELD', 'output':str(out), 'rows': rows, 'activation_authorized':False,
+                'new_model_calls':0, 'new_fit_calls':0}
+    finally:
+        if temp.exists(): shutil.rmtree(temp)
 
 
 def build_successor_documents(*, original, plan, fragments, target, dispatch, width,
@@ -155,10 +248,9 @@ def execute(config_path):
     cfg = strict_json(Path(config_path).read_bytes())
     fields = {'schema', 'mode', 'repo', 'data', 'output', 'assets_manifest', 'candidate',
               'plan', 'fragments', 'target', 'dispatch', 'width', 'supply'}
-    require(isinstance(cfg, dict) and set(cfg) == fields and
+    require(isinstance(cfg, dict) and set(cfg) == (fields | ({'terminal'} if cfg.get('mode') == 'finalize' else set())) and
             cfg['schema'] == 'saea-checkpoint-successor-compiler-v1', 'exact compiler schema required')
     require(cfg['mode'] in ('prepare', 'finalize'), 'invalid compiler mode')
-    require(cfg['mode'] == 'prepare', 'finalize unavailable: native FIT endpoint closure is not implemented')
     repo, data, out = (Path(cfg[k]) for k in ('repo', 'data', 'output'))
     require(all(p.is_absolute() for p in (repo, data, out)) and repo.is_dir() and data.is_dir(), 'absolute existing roots required')
     require(out.parent.is_dir() and not out.parent.is_symlink() and not os.path.lexists(out), 'fresh output required')
@@ -211,6 +303,8 @@ def execute(config_path):
             strict_json((data / supply['new']['relpath']).read_bytes())['output'], 'supply output differs')
     base = strict_json(assets['configs/baseline/' + fragments['baseline'] + '.json'])
     require(base['prepared_phase_supply'] == supply['old'], 'registered supply differs')
+    if cfg['mode'] == 'finalize':
+        return finalize(cfg, assets, candidate, plan, repo, data, out)
     temp = Path(tempfile.mkdtemp(prefix='.' + out.name + '.', dir=out.parent))
     try:
         os.chmod(temp, 0o700)
