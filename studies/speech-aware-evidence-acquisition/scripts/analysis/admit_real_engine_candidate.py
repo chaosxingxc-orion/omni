@@ -368,7 +368,7 @@ def _admit_external(repo, data, config):
             for field in ('execution_profile','split_role','split_identity_hash','planned_model_calls','planned_gpu_hours','planned_speech_audio_seconds'):
                 if old_receipt['budget'][kind].get(field) != plans[kind]['execution_plan'].get(field):
                     raise ValueError('successor budget differs from predecessor authority')
-    rows = validate_workload(repo,data,name,spec)
+    rows = validate_workload(repo,data,name,spec,**({'runtime_overlay':overlay} if overlay is not None else {}))
     assert_execution_binding(spec,repo=repo)
     if 'stage3_algorithm' in exp:
         from speech_aware_evidence_acquisition.core.stage3_algorithms import validate_stage3_algorithm_label
@@ -524,7 +524,7 @@ def _admit_external(repo, data, config):
     seal()
     final_spec=read(resolve_asset(repo,candidate_rel))
     final_exp=read(resolve_asset(repo,exp_rel)); final_cell,=final_exp['cells']
-    validate_workload(repo,data,name,final_spec)
+    validate_workload(repo,data,name,final_spec,**({'runtime_overlay':overlay} if overlay is not None else {}))
     final_pins={kind:{'relpath':config['plans'][kind]['relpath'],'sha256':sha(resolve_asset(repo,config['plans'][kind]['relpath']))} for kind in ('generation','fit','protocol')}
     final_plans=validate_successor_plans(repo,final_spec,final_exp,final_pins,fresh=fresh)
     for kind in ('generation', 'fit'):

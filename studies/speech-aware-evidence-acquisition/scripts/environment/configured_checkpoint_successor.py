@@ -403,7 +403,7 @@ def finalize(cfg, assets, candidate, plan, repo, data, out):
         from speech_aware_evidence_acquisition.core.flight.factory import build_flight_runtime
         with asset_environment(temporary_manifest, width=cfg['width'],
                                profile=successor.get('profile')):
-            rows = validate_workload(repo, data, names['experiment'], successor)
+            rows = validate_workload(repo, data, names['experiment'], successor, **({'runtime_overlay': overlay} if overlay is not None else {}))
             assert_execution_binding(successor, repo=repo)
             cell, = load_campaign_cells(repo, names['experiment'])
             with tempfile.TemporaryDirectory(prefix='saea-successor-runtime-') as runtime:

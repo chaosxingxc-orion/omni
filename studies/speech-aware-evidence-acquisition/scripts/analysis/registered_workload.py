@@ -61,7 +61,7 @@ def assert_execution_binding(spec, environ=None, *, repo=None):
         raise ValueError('full-test execution requires registered C96 per instance environment')
 
 
-def validate_workload(repo, data, name, spec):
+def validate_workload(repo, data, name, spec, runtime_overlay=None):
     if name != spec["cell"] or name != spec["experiment"]:
         raise ValueError("registered workload identity mismatch")
     from speech_aware_evidence_acquisition.core.experiment_assets import resolve_asset
@@ -132,7 +132,7 @@ def validate_workload(repo, data, name, spec):
         return validate(repo, data, name, spec, exp, view)
     if spec.get("workload_kind") == "intent-slot-node-ablation":
         from intent_slot_workload import validate
-        return validate(repo,data,name,spec,exp,view)
+        return validate(repo,data,name,spec,exp,view,**({'runtime_overlay':runtime_overlay} if runtime_overlay is not None else {}))
     if spec.get("workload_kind") == "solver-output-protocol-pair":
         from solver_protocol_workload import validate
         return validate(repo,data,name,spec,exp,view)

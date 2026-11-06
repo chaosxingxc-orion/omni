@@ -471,7 +471,7 @@ class PairWorkload:
         publish_new(out/'complete.json', raw(result)); return result
 
 
-    def validate(self, repo, data, name, spec, exp, view):
+    def validate(self, repo, data, name, spec, exp, view, runtime_overlay=None):
         from tfrl_odd40_cells import verify_output
         from speech_aware_evidence_acquisition.core.flight.native_recovery import native_contact_custody_enabled
         base, expected, roster, expected_view, binding = self.derive(repo, data, spec['material'])
@@ -497,6 +497,11 @@ class PairWorkload:
         if is_checkpoint:
             from speech_aware_evidence_acquisition.core.config import compose, protocol_hash
             current = compose(repo, binding['model_fragment'], self.DATASET, self.NAME, self.NAME, data_root=data)
+            if runtime_overlay is not None:
+                from speech_aware_evidence_acquisition.core.flight.runtime_overlay import apply_runtime_overlay
+                values = apply_runtime_overlay(current.values, runtime_overlay)
+                current = type(current)(values=values, config_hash=hashlib.sha256(json.dumps(
+                    values, sort_keys=True, separators=(',', ':')).encode()).hexdigest(), fragments=current.fragments)
             if (spec.get('composed_config_hash') != current.config_hash
                     or spec.get('protocol_hash') != protocol_hash(current.config_hash, current.values['arm'], roster['split_identity_hash'])):
                 raise ValueError('successor composed/protocol identity differs')
