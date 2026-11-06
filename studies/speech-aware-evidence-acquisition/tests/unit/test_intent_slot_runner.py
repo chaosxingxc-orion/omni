@@ -75,6 +75,29 @@ def harness(tmp_path, mode='batched', *, plan=None, data=None, replay=None, fail
     return h
 
 
+def test_node_rails_preserves_wire_system_with_trailing_newline(tmp_path):
+    h = harness(tmp_path)
+    policy = json.loads(h.config.intent_slot_pipeline_json)
+    policy.update(schema='saea-intent-slot-pipeline-v2',
+                  duplicate_candidate_policy='group_v2', node_rails='sdk-handoff-v1',
+                  answer_only_fallback='budgeted-v1')
+    h.program = default_phase_program('phase-native-intent-slot-batched-v2')
+    h.config = replace(h.config, intent_slot_pipeline_json=canonical(policy))
+    original = h.adapter.assemble_prompt
+    def assemble(sample, supply):
+        system, user = original(sample, supply)
+        return ({**system, 'content': f"fake task\n\nTask contract:\ntask-contract-for-{sample.sample_id}\n"}, user)
+    h.adapter.assemble_prompt = assemble
+    try:
+        result = h.run()
+    finally:
+        cost = h.close()['cost']
+    assert len(result.results) == 1
+    assert cost['calls_used'] == 3
+    assert all(value['rendered']['messages'][0]['content'].endswith('\n')
+               for value in h.prepared.values())
+
+
 @pytest.mark.parametrize('mode,contacts',[('batched',3),('per_candidate',4)])
 def test_raw_audio_pipeline_and_bound_sources(tmp_path,mode,contacts):
     h=harness(tmp_path,mode)
