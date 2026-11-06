@@ -44,6 +44,17 @@ def _composition(doc):
         _pin({'path': str(path), 'sha256': item['sha256']})
         names[kind] = item['name']
     result = compose(repo, **names, data_root=data)
+    if 'runtime_config' in doc:
+        import os
+        from speech_aware_evidence_acquisition.core.flight.factory import load_external_runtime_config
+        from speech_aware_evidence_acquisition.core.flight.runtime_overlay import apply_runtime_overlay
+        pin = doc['runtime_config']; _pin(pin)
+        if os.environ.get('SAEA_RUNTIME_CONFIG_SHA256') != pin['sha256']:
+            raise ValueError('runtime environment pin differs')
+        overlay = load_external_runtime_config(Path(pin['path']))
+        values = apply_runtime_overlay(result.values, overlay)
+        result = type(result)(values=values, config_hash=hashlib.sha256(
+            json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest(), fragments=result.fragments)
     if result.config_hash != doc['config_sha256']:
         raise ValueError('composed config SHA256 differs')
     return repo, data, names, result
@@ -135,10 +146,15 @@ def _bridge(doc):
     if not isinstance(bridge, ImageReleaseCompatibility):
         raise ValueError('image release bridge and explicit source review required')
     impl = {key: hashlib.sha256((repo / path).read_bytes()).hexdigest() for key, path in IMPLEMENTATION.items()}
+    current_overlay = None
+    if 'runtime_config' in doc:
+        from speech_aware_evidence_acquisition.core.flight.factory import load_external_runtime_config
+        current_overlay = load_external_runtime_config(Path(doc['runtime_config']['path']))
     proof = bridge.precheck(repo_root=repo, data_root=data, current_fragments=names, header=header,
         run_id=doc['run_id'], predecessor_attempt_id=attempt,
         current_protocol_hash=protocol_hash(cfg.config_hash, cfg.values['arm'], header['split_identity_hash']),
-        current_split_identity_hash=header['split_identity_hash'], current_implementation=impl, declaration=declaration)
+        current_split_identity_hash=header['split_identity_hash'], current_implementation=impl, declaration=declaration,
+        **({'current_runtime_overlay': current_overlay} if current_overlay is not None else {}))
     return {'ok': True, 'proof': proof, 'checkpoint_sha256': checkpoint.sha256,
             'checkpoint_rows': len(checkpoint.rows), 'activation_authorized': False,
             'scope': 'offline bridge precheck only; no terminal ledger verification or authorization'}
@@ -184,7 +200,7 @@ def execute(path):
         raise ValueError('invalid validation schema')
     mode = doc.get('mode')
     fields = {'render': {'session', 'requests'}, 'bridge-precheck': {'bridge', 'checkpoint', 'run_id', 'predecessor_attempt_id', 'successor_attempt_id'}, 'gate': {'plan', 'runtime_root'}}
-    if mode not in fields or set(doc) != common | fields[mode]:
+    if mode not in fields or set(doc) - ({'runtime_config'} if mode == 'bridge-precheck' else set()) != common | fields[mode]:
         raise ValueError('exact validation mode and fields required')
     result = {'render': _render, 'bridge-precheck': _bridge, 'gate': _gate}[mode](doc)
     return {'schema': SCHEMA, 'mode': mode, 'input_sha256': hashlib.sha256(raw).hexdigest(),

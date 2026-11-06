@@ -311,6 +311,14 @@ def test_derive_real_campaign_and_identity(tmp_path):
     CampaignCell.from_document(exp['cells'][0])
     CheckpointCompatibility.from_document(bridge, attempt_id='new')
     assert base['native_contact_fit']['run_id'] == 'fit-new'
+    from speech_aware_evidence_acquisition.core.config import _compose_fragments
+    from speech_aware_evidence_acquisition.core.flight.runtime_overlay import apply_runtime_overlay
+    overlay = {'request_pipeline': {'enabled': False}, '_external_runtime_config': {'path': '/config/runtime.json', 'sha256': 'a'*64}}
+    b_overlay, e_overlay, candidate_overlay = compiler.build_successor_documents(**args, runtime_overlay=overlay)
+    values = _compose_fragments({'model':'model','dataset':'data','baseline':'base','experiment':'exp'},
+        dict(fragments, baseline=b_overlay, experiment=e_overlay), tmp_path).values
+    expected = hashlib.sha256(json.dumps(apply_runtime_overlay(values, overlay), sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    assert candidate_overlay['composed_config_hash'] == expected
     assert successor['composed_config_hash'] != original['composed_config_hash']
     assert fragments['baseline']['native_contact_fit']['run_id'] == 'fit-old'
     from speech_aware_evidence_acquisition.core.flight.campaign import CampaignError

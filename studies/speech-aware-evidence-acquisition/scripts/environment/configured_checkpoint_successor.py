@@ -344,12 +344,22 @@ def finalize(cfg, assets, candidate, plan, repo, data, out):
     fragments = {kind: strict_json(assets['configs/' + kind + '/' + name + '.json'])
                  for kind, name in names.items()}
     original_blob = assets[cfg['candidate']['relpath']]
+    from speech_aware_evidence_acquisition.core.flight.checkpoint_compatibility import CheckpointCompatibility
+    bridge_doc = terminal['bridge']
+    overlay = None
+    if bridge_doc.get('evidence', {}).get('producer_runtime') is not None:
+        parsed_bridge = CheckpointCompatibility.from_document(bridge_doc, attempt_id=cfg['target']['attempt_id'])
+        old_files = parsed_bridge.old_source(run_id=candidate['run_id'], predecessor_attempt_id=candidate['attempt_id'])
+        overlay = parsed_bridge.runtime_overlay(old_files, run_id=candidate['run_id'], predecessor_attempt_id=candidate['attempt_id'])
+        runtime_path = Path(overlay['_external_runtime_config']['path'])
+        require(runtime_path.is_file() and digest(runtime_path.read_bytes()) == overlay['_external_runtime_config']['sha256'],
+                'successor runtime logical path or bytes differ')
     baseline, experiment, successor = build_successor_documents(
         original=candidate, plan=plan, fragments=fragments, target=cfg['target'],
         dispatch=cfg['dispatch'], width=cfg['width'], supply=cfg['supply']['new'],
         declarations=terminal['resume_from'], bridge=terminal['bridge'],
         registration_relpath=registration, registration_sha256=digest(original_blob), data=data,
-        predecessor_plan=cfg['plan'], execution_mode=validate_execution_mode(cfg))
+        predecessor_plan=cfg['plan'], execution_mode=validate_execution_mode(cfg), runtime_overlay=overlay)
     files = dict(assets)
     files[registration] = original_blob
     files[cfg['candidate']['relpath']] = encode(successor)
@@ -396,7 +406,8 @@ def finalize(cfg, assets, candidate, plan, repo, data, out):
             with tempfile.TemporaryDirectory(prefix='saea-successor-runtime-') as runtime:
                 runtime_obj = build_flight_runtime(repo, data, **names, run_id=cell.run_id, attempt_id=cell.attempt_id,
                     runtime_root=Path(runtime), lock_path=Path(terminal['lock']['path']),
-                    resume_from=cell.resume_from, checkpoint_compatibility=cell.checkpoint_compatibility)
+                    resume_from=cell.resume_from, checkpoint_compatibility=cell.checkpoint_compatibility,
+                    **({'runtime_config_path': runtime_path} if overlay is not None else {}))
                 require(getattr(runtime_obj, '_admitted_level', None) == cfg['width'],
                         'runtime admitted width was not applied')
                 require(getattr(runtime_obj, '_deployment_profile', None) == successor['profile'],
@@ -453,7 +464,7 @@ def finalize(cfg, assets, candidate, plan, repo, data, out):
 
 def build_successor_documents(*, original, plan, fragments, target, dispatch, width,
                               supply, declarations, bridge, registration_relpath, registration_sha256, data,
-                              predecessor_plan=None, execution_mode='generation'):
+                              predecessor_plan=None, execution_mode='generation', runtime_overlay=None):
     """Derive held successor documents from original registration and four fragments.
 
     This pure compiler does not itself certify any terminal state or authorize use.
@@ -490,7 +501,10 @@ def build_successor_documents(*, original, plan, fragments, target, dispatch, wi
     baseline['native_contact_fit']['run_id'] = target['fit_run_id']
     baseline['native_contact_fit']['attempt_id'] = target['fit_attempt_id']
     baseline['prepared_phase_supply'] = copy.deepcopy(supply)
-    if dispatch is None:
+    if runtime_overlay is not None:
+        require(dispatch == runtime_overlay.get('dispatch'), 'successor dispatch differs from authenticated overlay')
+        baseline.pop('dispatch', None)
+    elif dispatch is None:
         baseline.pop('dispatch', None)
     else:
         baseline['dispatch'] = copy.deepcopy(dispatch)
@@ -517,6 +531,10 @@ def build_successor_documents(*, original, plan, fragments, target, dispatch, wi
              'baseline': original['baseline'], 'experiment': original['experiment']}
     docs = dict(fragments, baseline=baseline, experiment=experiment)
     composed = _compose_fragments(names, docs, data)
+    if runtime_overlay is not None:
+        from speech_aware_evidence_acquisition.core.flight.runtime_overlay import apply_runtime_overlay
+        values = apply_runtime_overlay(composed.values, runtime_overlay)
+        composed = type(composed)(values=values, config_hash=digest(json.dumps(values,sort_keys=True,separators=(',', ':')).encode()), fragments=composed.fragments)
     candidate['composed_config_hash'] = composed.config_hash
     candidate['protocol_hash'] = protocol_hash(composed.config_hash, composed.values['arm'],
                                                 original['split_identity_hash'])

@@ -393,7 +393,7 @@ def authenticate_git_capture(commit, commit_object, listing_text, source_tar):
     return files, listing
 
 
-def authenticated_old_config(files, names, header, startup_data_root):
+def authenticated_old_config(files, names, header, startup_data_root, runtime_overlay=None):
     """Recompose authenticated old fragments without reading external resolver env."""
     from ..config import _parse_fragment, _compose_fragments, protocol_hash, drop_null_arms
     from ..reasoning_knobs import fold_into_decoding
@@ -416,7 +416,13 @@ def authenticated_old_config(files, names, header, startup_data_root):
         merged.update(normalized[kind])
     merged = drop_null_arms(merged)
     merged = fold_into_decoding(merged) or merged
-    config_hash = sha(json.dumps(merged, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode())
+    if runtime_overlay is not None:
+        from .runtime_overlay import apply_runtime_overlay
+        values = apply_runtime_overlay(composed.values, runtime_overlay, error_type=CheckpointCompatibilityError)
+        config_hash = sha(json.dumps(values, sort_keys=True, separators=(',', ':')).encode())
+        composed = type(composed)(values=values, config_hash=config_hash, fragments=composed.fragments)
+    else:
+        config_hash = sha(json.dumps(merged, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode())
     require(config_hash == header.get('config_hash'), 'predecessor config hash differs')
     require(protocol_hash(config_hash, composed.values['arm'], header['split_identity_hash']) == header.get('protocol_hash'), 'predecessor protocol differs')
     composed = type(composed)(values=composed.values, config_hash=config_hash, fragments=composed.fragments)
@@ -791,7 +797,7 @@ class ImageReleaseCompatibility(CheckpointCompatibility):
             'change':'contact-executor-width-v1','reviewed_source_changes':{}}, attempt_id=attempt_id)
         require(document['change'] == 'image-release-operational-v1', 'unreviewed release transition')
         evidence = document['evidence']
-        require(isinstance(evidence, Mapping) and set(evidence) - set(PRODUCER_SCHEMAS) == {'commit_object','tree_listing','source_archive','release_manifest','source_review','reference_pins','startup_data_root'}, 'invalid release bridge evidence')
+        require(isinstance(evidence, Mapping) and set(evidence) - set(PRODUCER_SCHEMAS) - {'producer_runtime'} == {'commit_object','tree_listing','source_archive','release_manifest','source_review','reference_pins','startup_data_root'}, 'invalid release bridge evidence')
         for key in ('commit_object','tree_listing','source_archive','release_manifest','source_review','reference_pins'):
             pin = evidence[key]
             require(isinstance(pin, Mapping) and set(pin) == {'path','sha256'} and isinstance(pin['path'],str) and Path(pin['path']).is_absolute() and isinstance(pin['sha256'],str) and re.fullmatch('[0-9a-f]{64}',pin['sha256']), 'invalid evidence pin')
@@ -810,6 +816,16 @@ class ImageReleaseCompatibility(CheckpointCompatibility):
                         and isinstance(pin['path'], str) and Path(pin['path']).is_absolute()
                         and isinstance(pin['sha256'], str) and re.fullmatch('[0-9a-f]{64}', pin['sha256']),
                         'invalid workspace evidence pin')
+        if 'producer_runtime' in evidence:
+            runtime = evidence['producer_runtime']
+            require('producer_workspace' in evidence and isinstance(runtime, Mapping)
+                    and set(runtime) == {'logical_path', 'config'}
+                    and isinstance(runtime['logical_path'], str), 'invalid producer runtime evidence')
+            pin = runtime['config']
+            require(isinstance(pin, Mapping) and set(pin) == {'path', 'sha256'}
+                    and isinstance(pin['path'], str) and Path(pin['path']).is_absolute()
+                    and isinstance(pin['sha256'], str) and re.fullmatch('[0-9a-f]{64}', pin['sha256']),
+                    'invalid runtime config pin')
         require(isinstance(evidence['startup_data_root'],str) and evidence['startup_data_root'].startswith('/') and evidence['startup_data_root'] != '/', 'invalid startup data root')
         return cls(base.predecessor_commit,base.predecessor_fragments,base.successor_attempt_id,document['change'],{},copy.deepcopy(dict(evidence)))
 
@@ -833,18 +849,63 @@ class ImageReleaseCompatibility(CheckpointCompatibility):
                 raise CheckpointCompatibilityError('producer verification failed: ' + str(exc)) from exc
         return files
 
+    def runtime_overlay(self, files, *, run_id=None, predecessor_attempt_id=None):
+        runtime = self.evidence.get('producer_runtime')
+        if runtime is None:
+            return None
+        from .factory import load_external_runtime_config
+        import os
+        workspace = self.evidence['producer_workspace']
+        _, launch, readonly = _producer_context(files, self.predecessor_commit, workspace,
+                                                run_id=run_id, attempt_id=predecessor_attempt_id)
+        logical = runtime['logical_path']
+        argv = launch['argv']
+        containers = json.loads(_pinned_bytes(workspace['container']))
+        container = containers[0]
+        require(isinstance(container.get('Id'), str) and re.fullmatch('[0-9a-f]{64}', container['Id'])
+                and container.get('Name', '').lstrip('/') == launch.get('container_name'),
+                'producer container identity differs')
+        actual_args = container.get('Args', [])
+        require(isinstance(actual_args, list) and len(actual_args) >= len(argv) - 1
+                and actual_args[-(len(argv) - 1):] == argv[1:], 'producer container argv differs')
+        require(argv.count('--runtime-config') == 1 and argv.index('--runtime-config') + 1 < len(argv)
+                and argv[argv.index('--runtime-config') + 1] == logical, 'producer runtime argv differs')
+        require(launch['environment'].get('SPEECHRL_DATA_DIR') == self.evidence['startup_data_root'],
+                'producer startup root differs')
+        blob = _pinned_bytes(runtime['config'])
+        require(launch['environment'].get('SAEA_RUNTIME_CONFIG_SHA256') == sha(blob), 'producer runtime pin differs')
+        source = Path(readonly(logical))
+        require(source.is_file() and not source.is_symlink() and source.resolve() == source
+                and source.read_bytes() == blob, 'producer runtime mounted bytes differ')
+        old_env = os.environ.get('SAEA_RUNTIME_CONFIG_SHA256')
+        try:
+            os.environ['SAEA_RUNTIME_CONFIG_SHA256'] = sha(blob)
+            overlay = dict(load_external_runtime_config(Path(runtime['config']['path'])))
+        finally:
+            if old_env is None: os.environ.pop('SAEA_RUNTIME_CONFIG_SHA256', None)
+            else: os.environ['SAEA_RUNTIME_CONFIG_SHA256'] = old_env
+        overlay['_external_runtime_config']['path'] = logical
+        return overlay
+
     def precheck(self, *, repo_root, data_root, current_fragments, header, run_id,
                  predecessor_attempt_id, current_protocol_hash, current_split_identity_hash,
-                 current_implementation, declaration):
+                 current_implementation, declaration, current_runtime_overlay=None):
         from ..config import compose, read_fragment, protocol_hash
         repo = Path(repo_root); data = Path(data_root).resolve()
         require(header.get('run_id') == run_id and header.get('attempt_id') == predecessor_attempt_id and header.get('split_identity_hash') == current_split_identity_hash, 'predecessor identity differs')
-        old = self.old_source(run_id=run_id, predecessor_attempt_id=predecessor_attempt_id); old_docs, previous = authenticated_old_config(old,self.predecessor_fragments,header,self.evidence['startup_data_root'])
+        old = self.old_source(run_id=run_id, predecessor_attempt_id=predecessor_attempt_id)
+        overlay = self.runtime_overlay(old, run_id=run_id, predecessor_attempt_id=predecessor_attempt_id)
+        old_docs, previous = authenticated_old_config(old,self.predecessor_fragments,header,self.evidence['startup_data_root'],overlay)
+        require(current_runtime_overlay == overlay, 'current runtime overlay differs from authenticated producer')
         release = _release_inventory(repo,self.evidence['release_manifest'])
         reviews = _verify_review(self.evidence['source_review'], old, release)
         require({key:sha((repo/path).read_bytes()) for key,path in IMPLEMENTATION.items()} == dict(current_implementation), 'current implementation differs')
         new = {kind:read_fragment(repo,kind,current_fragments[kind]) for kind in FRAGMENTS}
         current = compose(repo,**current_fragments,data_root=data)
+        if overlay is not None:
+            from .runtime_overlay import apply_runtime_overlay
+            values = apply_runtime_overlay(current.values, overlay, error_type=CheckpointCompatibilityError)
+            current = type(current)(values=values, config_hash=sha(json.dumps(values,sort_keys=True,separators=(',', ':')).encode()), fragments=current.fragments)
         require(protocol_hash(current.config_hash,current.values['arm'],current_split_identity_hash) == current_protocol_hash, 'current protocol differs')
         cells = current.values.get('cells', [])
         require(len(cells)==1, 'registered compatibility requires one runtime cell')
