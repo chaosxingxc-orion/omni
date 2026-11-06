@@ -164,6 +164,7 @@ def main(argv=None) -> int:
     for name in ("repo-root", "data-root", "runtime-root", "lock-path"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--experiment")
+    parser.add_argument("--runtime-config", type=Path, help="pinned operational runtime overlay for check or seal-only")
     parser.add_argument("--campaign-plan", type=Path)
     parser.add_argument("--cell")
     parser.add_argument("--owner")
@@ -258,6 +259,13 @@ def main(argv=None) -> int:
         document = json.loads(args.lease_token_file.read_text(encoding="utf-8"))
         policy = WorkerExecutionPolicy(args.expected_session_id, document["token"])
         policy.assert_lease(root, run_id=cells[0].run_id, attempt_id=cells[0].attempt_id)
+    if args.runtime_config is not None:
+        if args.mode not in {"check", "seal-only"}:
+            raise CampaignError("runtime overlay is limited to check or seal-only")
+        import hashlib
+        raw = args.runtime_config.read_bytes()
+        if os.environ.get("SAEA_RUNTIME_CONFIG_SHA256") != hashlib.sha256(raw).hexdigest():
+            raise CampaignError("runtime overlay requires exact environment pin")
     flights = [
         build_flight_runtime(
             repo, root, model=cell.document["model_fragment"],
@@ -265,6 +273,7 @@ def main(argv=None) -> int:
             experiment=experiment, run_id=cell.run_id, attempt_id=cell.attempt_id,
             runtime_root=Path(args.runtime_root), lock_path=Path(args.lock_path),
             execution_policy=policy,
+            **({"runtime_config_path": args.runtime_config} if args.runtime_config is not None else {}),
             **({"native_contact_recovery": native_recovery} if native_recovery else {}),
             # E10 (owner decision 22): a recovery cell declares the aborted
             # attempt it resumes in the COMMITTED experiment fragment, pinned

@@ -174,3 +174,20 @@ def test_batch_driver_dispatches_a_seal_only_step_through_the_seal_only_mode():
     guard = driver[driver.index('log "step-start"'): driver.index("  prelaunch $order")]
     for refusal in ("declares a smoke", "declares a campaign_plan", "declares no resume_from"):
         assert refusal in guard
+
+
+def test_seal_only_runtime_overlay_requires_pin_and_reaches_factory(tmp_path, monkeypatch):
+    import hashlib
+    from speech_aware_evidence_acquisition.core.flight import cli
+    repo, data = tmp_path/'repo', tmp_path/'data'
+    runtime = Runtime()
+    _patch_cli(monkeypatch, cli, repo, runtime)
+    overlay = tmp_path/'runtime.json'; overlay.write_text('{}')
+    args = _args(repo, data) + ['--runtime-config', str(overlay)]
+    with pytest.raises(CampaignError, match='exact environment pin'):
+        cli.main(args)
+    seen = []
+    monkeypatch.setattr(cli, 'build_flight_runtime', lambda *a, **kw: seen.append(kw['runtime_config_path']) or runtime)
+    monkeypatch.setenv('SAEA_RUNTIME_CONFIG_SHA256', hashlib.sha256(overlay.read_bytes()).hexdigest())
+    assert cli.main(args) == 0
+    assert seen == [overlay]
