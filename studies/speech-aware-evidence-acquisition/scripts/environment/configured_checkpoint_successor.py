@@ -200,6 +200,9 @@ def _admission_documents(*, cfg, candidate, output_pins, plan_paths,
         'plans': plans, 'predecessor_decision': admission['predecessor_decision'],
         'decision_relpath': decision, 'workspace': str(workspace),
     }
+    if cfg['terminal']['bridge'].get('evidence', {}).get('producer_runtime') is not None:
+        runtime = cfg['terminal']['bridge']['evidence']['producer_runtime']
+        external['runtime_config'] = {'path': runtime['logical_path'], 'sha256': runtime['config']['sha256']}
     operation = {
         'schema': 'saea-successor-admission-operation-v1',
         'admission_config': 'docs/readiness/' + candidate['cell'] + '/external-successor-admission.json',

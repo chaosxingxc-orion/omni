@@ -164,12 +164,17 @@ def fresh_ledger(text, run, fit, plans, original):
     return ''.join(lines)
 
 
-def verify_registration_identity(repo, name, spec, cell, data=None):
+def verify_registration_identity(repo, name, spec, cell, data=None, runtime_overlay=None):
     """Reject changed configuration before minting an irreversible receipt."""
     from speech_aware_evidence_acquisition.core.config import compose, protocol_hash
     args = (repo, cell['model_fragment'], cell['dataset_fragment'],
             cell['baseline_fragment'], name)
     cfg = compose(*args, data_root=data) if data is not None else compose(*args)
+    if runtime_overlay is not None:
+        from speech_aware_evidence_acquisition.core.flight.runtime_overlay import apply_runtime_overlay
+        values = apply_runtime_overlay(cfg.values, runtime_overlay)
+        cfg = type(cfg)(values=values, config_hash=hashlib.sha256(
+            json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest(), fragments=cfg.fragments)
     expected_protocol = protocol_hash(cfg.config_hash, cfg.values['arm'],
                                       spec['split_identity_hash'])
     if (spec.get('composed_config_hash') != cfg.config_hash
@@ -356,7 +361,7 @@ def _admit_external(repo, data, config):
         original_plan_rel = f"docs/readiness/{old['cell']}/generation-plan-registered-v1.json"
         original_plan_bytes = resolve_asset(repo,original_plan_rel).read_bytes()
         old_receipt = validate_predecessor_decision(data,spec,old,config['predecessor_decision'],config['decision_relpath'])
-    verify_registration_identity(repo,name,spec,cell,data)
+    verify_registration_identity(repo,name,spec,cell,data,runtime_overlay=overlay)
     plans = validate_successor_plans(repo,spec,exp,config['plans'],fresh=fresh)
     if not fresh:
         for kind in ('generation','fit'):
