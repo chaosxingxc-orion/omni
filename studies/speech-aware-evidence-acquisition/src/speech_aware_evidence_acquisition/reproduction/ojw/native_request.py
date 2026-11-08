@@ -543,6 +543,10 @@ class MeteredNativeSpeechRequest:
                 decoding = resolve_node_decoding(decoding, self._role_thinking_policy, request.role_id)
             except ReasoningKnobError as error:
                 raise NativeSpeechRequestError(str(error)) from error
+        # A thinking policy can restore its own answer reserve; the registered
+        # role cap remains the final upper bound on the actual request.
+        if cap is not None:
+            decoding['max_tokens'] = min(decoding['max_tokens'], cap)
         # NX-T R1: this contact's ARM override (the per-node thinking policy of the Perception branch it belongs to), composed after
         # the role-level one. The delivering branch and the twin have no entry, so their requests are the locked plan's.
         arm_id = getattr(request.context, "perception_branch_id", None)
@@ -593,10 +597,6 @@ class MeteredNativeSpeechRequest:
             if type(decoding.get("max_tokens")) is not int or slot_repair_policy["answer_tokens"] > decoding["max_tokens"]:
                 raise NativeSpeechRequestError("Slot repair answer budget exceeds parent completion cap")
             decoding = slot_repair_decoding(decoding, slot_repair_policy)
-        # Policies and branch overrides may restore a larger answer reserve;
-        # the registered role cap remains the final limit on the wire.
-        if cap is not None:
-            decoding['max_tokens'] = min(decoding['max_tokens'], cap)
         kwargs["decoding_params"] = decoding
         # The control envelope restates the sequence against the WIRE system text (``native_framework_history`` requires ``messages[0]`` to equal the payload's
         # ``task_instruction``); for a contact with ``framework_system`` set that is the longer wire text, for every other contact the framework's own.
