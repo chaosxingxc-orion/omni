@@ -21,6 +21,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from tools.experiments import stage as stages
+from tools.experiments import leak_scan
 from tools.experiments.local_runtime_storage import mount_for
 from tools.experiments.state import read_json
 
@@ -42,7 +43,7 @@ def tree(root):
 def drive(root, shards, tag="", name="hash-audit"):
     """Plan, run every shard in-process, merge.  Returns (merge result, run root)."""
     run_root = root.parent / f"{root.name}{tag}-run"
-    stages.plan(name, str(root), shards, str(run_root))
+    stages.plan(name, stages.stage_params(name, str(root)), shards, str(run_root))
     for index in range(shards):
         stages.run_shard(name, str(run_root), index, threads=2)
     return stages.merge(name, str(run_root)), run_root
@@ -311,3 +312,53 @@ def test_the_cli_drives_plan_run_all_merge_verify(tmp_path):
     assert outputs["verify"]["ok"] is True
     digest = hashlib.sha256(merged_bytes(Path(run_dir))).hexdigest()
     assert outputs["merge"]["merged_sha256"] == digest
+
+
+# -- a fold report: the leak scan's answer must not depend on the split ---------
+
+# Assembled from pieces so this file stays clean under the very rule it drives.
+MOUNT = "/mnt/" + "cephfs"
+
+
+def leak_tree(tmp_path):
+    root = tmp_path / "base"
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts/late.py").write_text(f"P = '{MOUNT}/someone'\n")
+    (root / "scripts/early.py").write_text("P = '${local.storage.shared_root}/x'\n")
+    (root / "scripts/mid.py").write_text("H = '" + "/home/" + "someone'\n")
+    return root
+
+
+def drive_leak(root, shards, tag=""):
+    run_root = root.parent / f"{root.name}{tag}-run"
+    params = stages.stage_params("leak-scan", str(root), ["scripts"])
+    stages.plan("leak-scan", params, shards, str(run_root))
+    for index in range(shards):
+        stages.run_shard("leak-scan", str(run_root), index, threads=2)
+    result = stages.merge("leak-scan", str(run_root))
+    return result, run_root
+
+
+@pytest.mark.parametrize("shards", [1, 2, 5])
+def test_the_leak_scan_answers_the_same_at_every_shard_count(tmp_path, shards):
+    root = leak_tree(tmp_path)
+    expected = leak_scan.check(str(root), ("scripts",))
+    result, run_root = drive_leak(root, shards)
+    report = read_json(run_root / "stages/leak-scan/REPORT.json")
+    # The report is folded from the merged records, so it is the serial answer
+    # exactly -- not merely the same finding count.
+    assert report == expected
+    assert result["merged_sha256"] == drive_leak(root, 7, tag="-seven")[0]["merged_sha256"]
+    assert report["scanned"] == 3 and [v["path"] for v in report["violations"]] == \
+        ["scripts/late.py", "scripts/mid.py"]
+
+
+def test_verify_re_derives_the_leak_scan_and_its_report(tmp_path):
+    root = leak_tree(tmp_path)
+    _, run_root = drive_leak(root, 2)
+    assert stages.verify("leak-scan", str(run_root))["ok"] is True
+    (root / "scripts/early.py").write_text(f"P = '{MOUNT}/someone'\n")
+    report = stages.verify("leak-scan", str(run_root))
+    assert report["ok"] is False
+    assert [(item["key"], item["reason"]) for item in report["mismatches"]] == \
+        [("scripts/early.py", "record differs from the input")]

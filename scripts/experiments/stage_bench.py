@@ -32,7 +32,7 @@ def measure(name, root, base, shards, jobs, threads):
     if (run_root / "stages" / name / "PLAN.json").exists():
         raise stages.StageError(f"{run_root} already holds a plan; use a fresh --run-root")
     wall_started = time.monotonic()
-    manifest = stages.plan(name, str(root), shards, str(run_root))
+    manifest = stages.plan(name, stages.stage_params(name, str(root)), shards, str(run_root))
     planned = time.monotonic()
     summary = stages.run_stage(name, str(run_root), jobs, threads)
     ran = time.monotonic()

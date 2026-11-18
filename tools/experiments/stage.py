@@ -30,7 +30,8 @@ import uuid
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
-from .config import ConfigError, canonical
+from .config import ConfigError, canonical, digest
+from . import leak_scan
 from .state import Store, read_json, now
 
 
@@ -98,6 +99,10 @@ class Stage:
 
     name = ""
 
+    def params(self, root, scopes=None):
+        """How a CLI ``--root`` becomes this stage's frozen parameters."""
+        return root
+
     def keys(self, params):
         """Yield stable string keys for every unit of work.  Order is irrelevant."""
         raise NotImplementedError
@@ -109,6 +114,10 @@ class Stage:
     def verify_record(self, key, record, params):
         """Return True when ``record`` still matches the input.  Never trusts the record."""
         raise NotImplementedError
+
+    def report(self, records, params):
+        """Fold the merged records into the stage's answer, or None if the stream is it."""
+        return None
 
 
 class HashAudit(Stage):
@@ -174,7 +183,41 @@ class HashAudit(Stage):
         return self.record(key, root) == record
 
 
-STAGES = {stage.name: stage for stage in (HashAudit(),)}
+class LeakScan(Stage):
+    """The local-fact scan, one record per tracked file.
+
+    The per-file answer is independent of every other file, so the split is
+    trivially safe -- and it is the scan that has to get faster: it reads the
+    whole base, and at one process it dominates the pre-release check.
+    """
+
+    name = "leak-scan"
+
+    def params(self, root, scopes=None):
+        return {"root": str(root), "scopes": list(scopes or leak_scan.DEFAULT_SCOPES)}
+
+    def keys(self, params):
+        return sorted(leak_scan.tracked_files(params["root"], tuple(params["scopes"])))
+
+    def record(self, key, params):
+        return leak_scan.record_file(params["root"], key)
+
+    def verify_record(self, key, record, params):
+        # Re-reads the file rather than believing the record, like the hash audit.
+        return self.record(key, params) == record
+
+    def report(self, records, params):
+        # The merged records are per-file; the answer a reader wants is the folded
+        # report, which is the same fold the serial scan performs.
+        return leak_scan.summarize(params["root"], records)
+
+
+STAGES = {stage.name: stage for stage in (HashAudit(), LeakScan())}
+
+
+def stage_params(name, root, scopes=None):
+    """Build a stage's frozen parameters from a CLI root."""
+    return stage_for(name).params(root, scopes)
 
 
 def stage_for(name):
@@ -463,6 +506,14 @@ def merge(name, run_root):
               "parallelism": manifest["parallelism"],
               "planned_keys_sha256": manifest["determinism"]["keys_sha256"],
               "merged_at": now()}
+    # A stage whose answer is a folded report gets it from the merged records, not
+    # from per-shard partials: folding shard-local answers would make the result
+    # depend on the split, which is the one thing the split must never change.
+    stage = stage_for(name)
+    folded = stage.report(list(_iter_records(directory / "merged.jsonl")), manifest["params"])
+    if folded is not None:
+        store.write(directory / "REPORT.json", folded)
+        result["report_sha256"] = digest(folded)
     store.write(directory / "MERGE.json", result)
     return result
 
@@ -521,5 +572,15 @@ def verify(name, run_root):
               checked == manifest["determinism"]["keys"], "checked": checked,
               "planned": manifest["determinism"]["keys"], "keys_sha256": digests.hexdigest(),
               "drift": drift, "mismatches": mismatches, "verified_at": now()}
+    # A folded report is derived from the merged stream, so verification re-folds it
+    # rather than trusting the copy written at merge time.
+    expected = read_json(directory / "MERGE.json")
+    if expected is not None and "report_sha256" in expected:
+        folded = digest(stage.report(list(_iter_records(directory / "merged.jsonl")),
+                                     manifest["params"]))
+        report["report_sha256"] = folded
+        if folded != expected["report_sha256"]:
+            report["ok"] = False
+            report["report_drift"] = "the folded report differs from the merged records"
     store.write(directory / "VERIFY.json", report)
     return report

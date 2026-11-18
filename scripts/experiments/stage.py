@@ -73,6 +73,8 @@ def main(argv=None):
     parser.add_argument("--stage", required=True, help=f"one of {sorted(stages.STAGES)}")
     parser.add_argument("--run-root", required=True, help="local directory holding stage state")
     parser.add_argument("--root", help="plan: input tree for the stage")
+    parser.add_argument("--scope", action="append", dest="scopes",
+                        help="plan: repo-relative path to scan; repeatable (stage-specific)")
     parser.add_argument("--shards", type=int, default=1, help="plan: number of shards (default 1)")
     parser.add_argument("--shard", type=int, help="run: single shard index")
     parser.add_argument("--jobs", type=int, default=None,
@@ -84,7 +86,8 @@ def main(argv=None):
         if args.command == "plan":
             if not args.root:
                 raise stages.StageError("plan needs --root")
-            result = stages.plan(args.stage, str(Path(args.root).resolve()), args.shards, run_root)
+            params = stages.stage_params(args.stage, str(Path(args.root).resolve()), args.scopes)
+            result = stages.plan(args.stage, params, args.shards, run_root)
         elif args.command == "run":
             if args.shard is None:
                 raise stages.StageError("run needs --shard")
