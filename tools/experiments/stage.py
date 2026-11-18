@@ -33,6 +33,7 @@ from pathlib import Path
 
 from .config import ConfigError, canonical, digest
 from . import leak_scan
+from .local_runtime_storage import mount_for
 from .state import Store, read_json, now
 
 
@@ -290,6 +291,29 @@ def stage_for(name):
     if name not in STAGES:
         raise StageError(f"unknown stage: {name}; known: {sorted(STAGES)}")
     return STAGES[name]
+
+
+def local_run_root(path):
+    """Refuse a run root that is shared, networked or read-only.
+
+    Shard output is hot state: on a shared mount every shard's writes contend for
+    the same network round trips, and on the affected hosts it is a policy
+    violation outright.  The check happens before the first byte rather than
+    after a long run.  Persistence of hot state is a separate gate
+    (``local_runtime_storage.require_training_storage``), which training calls.
+    Every entry point that writes stage state calls this, so the rule holds for
+    the CLI and for the benchmark, not just the one they remember.
+    """
+    resolved = Path(path).resolve()
+    record = mount_for(resolved, Path("/proc/self/mountinfo").read_text())
+    if record["filesystem"] in SHARED_FILESYSTEMS:
+        raise StageError(
+            f"run root must be local storage, found {record['filesystem']} at {record['mount']}: "
+            f"{resolved}; pass a local --run-root and keep shared mounts read-only")
+    if "ro" in record["options"].split(","):
+        raise StageError(f"run root is read-only: {resolved}")
+    resolved.mkdir(parents=True, exist_ok=True)
+    return str(resolved)
 
 
 # -- plan --------------------------------------------------------------------------------------

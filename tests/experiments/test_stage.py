@@ -423,6 +423,22 @@ def test_the_cli_refuses_a_shared_run_root(tmp_path):
     assert "run root must be local storage" in result.stderr
 
 
+def test_the_benchmark_refuses_a_shared_run_root(tmp_path):
+    # The benchmark writes the same stage state as the CLI, so the same guard has
+    # to hold there: a curve measured onto a shared mount measures the network.
+    point = shared_mount()
+    if point is None:
+        pytest.skip("this host mounts no shared filesystem to test the guard against")
+    root = tree(tmp_path / "tree")
+    result = subprocess.run(
+        [sys.executable, "-B", str(REPO / "scripts/experiments/stage_bench.py"),
+         "--stage", "hash-audit", "--root", str(root), "--run-root", point,
+         "--shards", "1"],
+        capture_output=True, text=True, timeout=60, cwd=str(REPO))
+    assert result.returncode == 2
+    assert "run root must be local storage" in result.stderr
+
+
 def test_the_cli_drives_plan_run_all_merge_verify(tmp_path):
     root = tree(tmp_path / "tree")
     run_dir = str(tmp_path / "run")

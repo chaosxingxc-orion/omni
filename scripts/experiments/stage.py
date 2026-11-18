@@ -32,29 +32,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from tools.experiments import stage as stages
-from tools.experiments.local_runtime_storage import mount_for
 from tools.experiments.state import read_json
-
-
-def local_run_root(path):
-    """Refuse a run root that is shared, networked or read-only.
-
-    Shard output is hot state: on a shared mount every shard's writes contend for
-    the same network round trips, and on the affected hosts it is a policy
-    violation outright.  The check happens before the first byte rather than
-    after a long run.  Persistence of hot state is a separate gate
-    (``local_runtime_storage.require_training_storage``), which training calls.
-    """
-    resolved = Path(path).resolve()
-    record = mount_for(resolved, Path("/proc/self/mountinfo").read_text())
-    if record["filesystem"] in stages.SHARED_FILESYSTEMS:
-        raise stages.StageError(
-            f"run root must be local storage, found {record['filesystem']} at {record['mount']}: "
-            f"{resolved}; pass a local --run-root and keep shared mounts read-only")
-    if "ro" in record["options"].split(","):
-        raise stages.StageError(f"run root is read-only: {resolved}")
-    resolved.mkdir(parents=True, exist_ok=True)
-    return str(resolved)
 
 
 def _run_one(args):
@@ -82,7 +60,7 @@ def main(argv=None):
     parser.add_argument("--threads", type=int, default=None, help="per-shard worker threads")
     args = parser.parse_args(argv)
     try:
-        run_root = local_run_root(args.run_root)
+        run_root = stages.local_run_root(args.run_root)
         if args.command == "plan":
             if not args.root:
                 raise stages.StageError("plan needs --root")

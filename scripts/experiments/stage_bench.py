@@ -28,7 +28,11 @@ from tools.experiments import stage as stages
 
 
 def measure(name, root, base, shards, jobs, threads):
-    run_root = Path(base) / f"shards-{shards:03d}"
+    # The benchmark writes the same stage state the CLI does, so it answers to the
+    # same rule: a curve measured on a shared mount is not a curve of the stage,
+    # it is a curve of the network, and on the affected hosts it is a write the
+    # storage policy forbids outright.
+    run_root = Path(stages.local_run_root(Path(base) / f"shards-{shards:03d}"))
     if (run_root / "stages" / name / "PLAN.json").exists():
         raise stages.StageError(f"{run_root} already holds a plan; use a fresh --run-root")
     wall_started = time.monotonic()
