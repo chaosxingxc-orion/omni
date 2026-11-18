@@ -222,6 +222,62 @@ def test_two_merges_of_the_same_shards_agree(tmp_path):
     assert merged_bytes(run_root)  # unchanged by the second merge
 
 
+# -- merge moves bytes, it does not rebuild them -------------------------------------------------
+
+def test_a_single_shard_merge_is_the_shard_file_byte_for_byte(tmp_path):
+    """One shard is the degenerate split, so the merge has nothing to reorder.
+
+    It must not re-encode either: the shard already wrote canonical lines, and a
+    merge that parsed and re-serialised every record would make the merged bytes
+    a second opinion about the shard's, which is one more place to disagree.
+    """
+    _, run_root = drive(tree(tmp_path / "tree"), 1)
+    shard = run_root / "stages/hash-audit/shards/000/records.jsonl"
+    assert merged_bytes(run_root) == shard.read_bytes()
+
+
+def test_a_multi_shard_merge_is_the_same_lines_interleaved(tmp_path):
+    _, run_root = drive(tree(tmp_path / "tree"), 4)
+    directory = run_root / "stages/hash-audit/shards"
+    shard_lines = [line for index in range(4)
+                   for line in (directory / f"{index:03d}/records.jsonl").read_bytes().splitlines(True)]
+    merged_lines = merged_bytes(run_root).splitlines(True)
+    # Same multiset of lines, restored to key order: no line was rewritten.
+    assert sorted(merged_lines) == sorted(shard_lines)
+    assert [json.loads(line)["key"] for line in merged_lines] == sorted(
+        json.loads(line)["key"] for line in shard_lines)
+
+
+def test_a_report_stage_folds_without_re_reading_the_merged_file(tmp_path, monkeypatch):
+    """The fold is the answer, and it must cost no extra read of what was just written.
+
+    A merged leak scan is 215k records; reading them back to fold them doubled
+    the merge wall.  The records are collected as the merge streams past, so a
+    merge that re-opened merged.jsonl would be paying for the parse twice.
+    """
+    root = leak_tree(tmp_path)
+    run_dir = str(tmp_path / "run")
+    params = stages.stage_params("leak-scan", str(root), ["scripts"])
+    stages.plan("leak-scan", params, 2, run_dir)
+    for index in range(2):
+        stages.run_shard("leak-scan", run_dir, index, threads=1)
+
+    def refuse(filename):
+        raise AssertionError(f"merge re-read {filename} instead of folding the stream")
+
+    monkeypatch.setattr(stages, "_iter_records", refuse)
+    result = stages.merge("leak-scan", run_dir)
+    assert "report_sha256" in result
+    assert read_json(tmp_path / "run/stages/leak-scan/REPORT.json") == \
+        leak_scan.check(str(root), ("scripts",))
+
+
+def test_the_stage_contract_says_whether_a_report_needs_every_record():
+    assert stages.Stage.folds is False       # the default: the stream is the answer
+    assert stages.stage_for("hash-audit").folds is False
+    assert stages.stage_for("leak-scan").folds is True
+
+
 # -- verify re-derives, never trusts the receipt ------------------------------------------------
 
 def test_verify_passes_on_an_untouched_tree(tmp_path):

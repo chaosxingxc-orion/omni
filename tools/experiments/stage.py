@@ -120,10 +120,17 @@ class Stage:
     CPU-bound stage given threads measures slower than one process, which is why
     the kind is declared here instead of guessed per run.  Either way the merged
     bytes are the same: both paths emit records in key order.
+
+    ``folds`` says whether ``report`` needs to see every record at once.  A
+    stage that leaves it False never has the merged records materialised, which
+    is what lets a multi-million-key audit merge in bounded memory; a stage that
+    folds into a report declares it, and the merge hands it the records as they
+    are written instead of re-reading the file afterwards.
     """
 
     name = ""
     worker_kind = "thread"
+    folds = False
 
     def params(self, root, scopes=None):
         """How a CLI ``--root`` becomes this stage's frozen parameters."""
@@ -161,6 +168,20 @@ class HashAudit(Stage):
         if not root.is_dir():
             raise StageError(f"hash-audit root is not a directory: {root}")
         found = []
+        # ``os.walk`` already hands back paths built from this root, so the
+        # relative key is a slice.  Going through ``Path.relative_to`` per file
+        # allocates a Path pair for every name in the tree and cost 3.5s of a
+        # 3.9s walk over 215k files -- the strings are identical, so the walk is
+        # the only thing that was slow.
+        prefix = str(root).rstrip("/") + "/"
+
+        def relative(directory, name):
+            joined = directory.rstrip("/") + "/" + name
+            if joined.startswith(prefix):
+                return joined[len(prefix):]
+            # A root spelled in a form ``os.walk`` did not echo back: fall back
+            # to the slow path rather than guess at the key.
+            return str(Path(directory, name).relative_to(root))
 
         def refused(error):
             # An unreadable directory cannot be enumerated, and ``os.walk`` would
@@ -172,7 +193,7 @@ class HashAudit(Stage):
         for directory, subdirectories, files in os.walk(root, followlinks=False, onerror=refused):
             subdirectories.sort()
             for name in files:
-                key = str(Path(directory, name).relative_to(root))
+                key = relative(directory, name)
                 if "\n" in key or "\0" in key:
                     raise StageError(f"path is not representable in the key file: {key!r}")
                 found.append(key)
@@ -235,6 +256,8 @@ class LeakScan(Stage):
     name = "leak-scan"
     # Each file's record is a regexp sweep of its bytes: pure Python, GIL-bound.
     worker_kind = "process"
+    # The answer is a fold over all records, not the record stream itself.
+    folds = True
 
     def params(self, root, scopes=None):
         return {"root": str(root), "scopes": list(scopes or leak_scan.DEFAULT_SCOPES)}
@@ -586,12 +609,30 @@ def _iter_records(filename):
             if line.strip():                yield json.loads(line)
 
 
+def _iter_lines(filename):
+    """Yield ``(record, line)`` for each record of a shard, line kept as bytes.
+
+    The record is parsed because the merge orders and checks on its key.  The
+    line is handed back untouched: a shard already wrote canonical JSON, so
+    re-encoding every record at merge time buys nothing and costs as much as
+    reading it.
+    """
+    with open(filename, "rb") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            yield json.loads(line), line if line.endswith(b"\n") else line + b"\n"
+
+
 def merge(name, run_root):
     """Concatenate settled shards back into one stable-key document.
 
     The k-way merge restores global key order without loading the stage into
     memory, so the merged bytes -- and therefore the digest -- depend only on the
-    shard contents, never on the order the shards happened to finish.
+    shard contents, never on the order the shards happened to finish.  What it
+    writes is the shards' own bytes in key order, not a re-encoding of them: with
+    one shard the merged file is that shard's file exactly, and with many it is
+    the same lines interleaved.
     """
     store, directory = Store(run_root), stage_dir(run_root, name)
     manifest = read_json(directory / "PLAN.json")
@@ -613,18 +654,21 @@ def merge(name, run_root):
         receipts.append({"index": index, "dispatch_id": receipt["dispatch_id"],
                          "records_sha256": receipt["records_sha256"]})
 
+    # A stage whose answer is a folded report gets it from the merged records, not
+    # from per-shard partials: folding shard-local answers would make the result
+    # depend on the split, which is the one thing the split must never change.
+    # The records are collected as the merge streams past, so a report stage pays
+    # for the parse it already does instead of a second read of the whole file.
+    stage = stage_for(name)
+    collected = [] if stage.folds else None
     merged = _stream_write(store, directory / "merged.jsonl",
-                           _merged_records(sources))
+                           _merged_records(sources, collected))
     result = {"schema": SCHEMA, "stage": name, "merged_sha256": merged,
               "ordering": "stable-key", "shards": receipts,
               "parallelism": manifest["parallelism"],
               "planned_keys_sha256": manifest["determinism"]["keys_sha256"],
               "merged_at": now()}
-    # A stage whose answer is a folded report gets it from the merged records, not
-    # from per-shard partials: folding shard-local answers would make the result
-    # depend on the split, which is the one thing the split must never change.
-    stage = stage_for(name)
-    folded = stage.report(list(_iter_records(directory / "merged.jsonl")), manifest["params"])
+    folded = stage.report(collected, manifest["params"]) if stage.folds else None
     if folded is not None:
         store.write(directory / "REPORT.json", folded)
         result["report_sha256"] = digest(folded)
@@ -632,15 +676,18 @@ def merge(name, run_root):
     return result
 
 
-def _merged_records(sources):
-    streams = [_iter_records(source) for source in sources]
+def _merged_records(sources, collected=None):
+    streams = [_iter_lines(source) for source in sources]
     try:
         previous = None
-        for record in heapq.merge(*streams, key=lambda item: item["key"]):
-            if previous is not None and record["key"] <= previous:
-                raise StageError(f"merged keys are not strictly increasing at {record['key']!r}")
-            previous = record["key"]
-            yield canonical(record) + b"\n"
+        for record, line in heapq.merge(*streams, key=lambda item: item[0]["key"]):
+            key = record["key"]
+            if previous is not None and key <= previous:
+                raise StageError(f"merged keys are not strictly increasing at {key!r}")
+            previous = key
+            if collected is not None:
+                collected.append(record)
+            yield line
     finally:
         for stream in streams:
             stream.close()
@@ -671,27 +718,36 @@ def verify(name, run_root):
     drift = None
     if digests.hexdigest() != manifest["determinism"]["keys_sha256"]:
         drift = "the input tree changed since the plan was frozen"
-    mismatches, checked = [], 0
-    previous = None
+    mismatches, checked, previous = [], 0, None
+    collected = [] if stage.folds else None
+    complete = True
     for record in _iter_records(directory / "merged.jsonl"):
         checked += 1
         if previous is not None and record["key"] <= previous:
             mismatches.append({"key": record["key"], "reason": "ordering"})
         previous = record["key"]
+        if collected is not None:
+            collected.append(record)
         if drift is None and not stage.verify_record(record["key"], record, manifest["params"]):
             mismatches.append({"key": record["key"], "reason": "record differs from the input"})
         if len(mismatches) > 20:
+            # The mismatch list is capped, so this pass saw a prefix of the file
+            # and cannot stand in for the fold below.
+            complete = False
             break
     report = {"schema": SCHEMA, "stage": name, "ok": drift is None and not mismatches and
               checked == manifest["determinism"]["keys"], "checked": checked,
               "planned": manifest["determinism"]["keys"], "keys_sha256": digests.hexdigest(),
               "drift": drift, "mismatches": mismatches, "verified_at": now()}
     # A folded report is derived from the merged stream, so verification re-folds it
-    # rather than trusting the copy written at merge time.
+    # rather than trusting the copy written at merge time.  When the pass above ran
+    # to the end its records are already in hand and the fold costs nothing; a pass
+    # that stopped early re-reads, because a partial fold is not the answer.
     expected = read_json(directory / "MERGE.json")
     if expected is not None and "report_sha256" in expected:
-        folded = digest(stage.report(list(_iter_records(directory / "merged.jsonl")),
-                                     manifest["params"]))
+        records = collected if complete and collected is not None \
+            else list(_iter_records(directory / "merged.jsonl"))
+        folded = digest(stage.report(records, manifest["params"]))
         report["report_sha256"] = folded
         if folded != expected["report_sha256"]:
             report["ok"] = False
