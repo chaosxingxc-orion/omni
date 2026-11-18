@@ -60,6 +60,16 @@
 
 串行 10.91s → 24 路 2.62s（4.2 倍），并已进入收益平台。默认宽度取 `min(available_cpus(), keys // 8)`：5 条记录不值得 fork 24 个进程，而显式 `--threads` 仍然可以强制并行（`test_verify_over_workers_gives_the_serial_answer` 与 `test_verify_limits_the_parallel_width_to_the_work` 分别钉住这两侧）。
 
+## 第三条热点为什么不是 `prepare` 的 artifact 核验
+
+计划里原写的第三条是 `state.py` 的 `file_hash` / `verified_file`——`runtime.prepare()` 在 `for artifact in requested:` 里串行调用它。实测后不改，理由不是“看起来快”：
+
+- 数量由配置决定，不由目录枚举：公开仓两份实验模板分别声明 1 个和 0 个 release artifact、0 个 task artifact；`delivery/` 下 18 份 2 MiB 以下的 JSON 没有一份带 `experiment` 段（都不是实验配置）。真正跑起来是几十个文件，不是 215k。
+- 单文件 sha256 在本机实测 1.2 GiB/s（256 MiB 0.22s），几十个文件合起来在百毫秒量级。
+- 大于 1 MiB 且显式 `immutable: true` 的资产本就复用 stat 收据，不重算。
+
+因此第三条热点选的是 `verify`（10.91 → 2.62s），并把 `prepare` 串行这件事写进基座文档：真出现数百个 artifact 的配置，再按同一套 worker 机制映射并附改前/改后墙钟。
+
 ## `worker_kind` 的另一端（leak-scan）
 
 `leak-scan` 每键一次纯 Python 正则扫描，同样持有 GIL，声明 `worker_kind = "process"`。分片曲线会低估它——`run_stage` 把 CPU 均分给各分片，`shards=1` 也已经拿到全部 24 个 worker。直接扫线程数才说明问题（6811 个文件的仓库，`merged_sha256` 三点相同 `347e580e0431…`）：

@@ -71,6 +71,8 @@ python3 scripts/experiments/stage.py verify  --stage hash-audit --run-root R
 
 `run-all` 每个分片一个进程，`--threads` 均分 `available_cpus()`（亲和掩码 ∩ cgroup 配额，不看 `nproc`），所以 `jobs * threads` 不超配额。`process` 型 stage 的批大小由计划键数推导（`min(256, items // (workers*8))`）：固定批大小会把“少量大文件”的分片压成一个任务而退化成串行，上限则防止大分片缓冲发不出去的记录。merge 只搬运各分片已写好的规范 JSON 行，按稳定键序交错，不重新编码，键以外的字节不解析；因此单分片时 `merged.jsonl` 与分片文件完全相同，摘要也只取决于分片内容、与完成先后无关。`verify` 用同一套 worker 机制重算每条记录（`verify_record` 就是“再算一遍 `record`”），父进程仍按文件序做键序检查、20 条不匹配上限与计数，所以答案与串行逐字节相同；默认宽度取 `min(available_cpus(), keys // 8)`，小计划不值得 fork。实测曲线与“改前/改后同摘要”的证据见[stage 并行曲线](../results/2026-11-19-stage-parallelism-curve.md)。
 
+`prepare` 的 artifact 核验保持串行，这是实测决定：它只 hash 配置显式声明的几十个文件，单文件 sha256 在本机 1.2 GiB/s，且大于 1 MiB 的 `immutable: true` 资产复用 stat 收据、不重算，所以并行省下的时间在噪声以下。这里没有“先并行再说”的余地——真要出现数百个 artifact 的配置，再按同一套 worker 机制映射，并附上改前/改后墙钟。
+
 新增 stage 只在 `STAGES` 注册表登记，不改驱动；需要新并行语义时改协议本身并补测试，不在实验里另起一套。
 
 ## 固定镜像与部署
