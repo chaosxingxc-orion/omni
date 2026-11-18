@@ -20,6 +20,7 @@ which refuses any path outside the run root.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import heapq
 import json
@@ -81,7 +82,7 @@ def available_cpus():
 
 
 def peak_rss_bytes():
-    """Peak resident set of this process, in bytes.
+    """Peak resident set of this process.
 
     ``ru_maxrss`` is kilobytes on Linux and bytes on macOS; the platform check
     keeps a receipt from silently reporting a 1024x-wrong figure.  A shard's
@@ -92,12 +93,37 @@ def peak_rss_bytes():
     return peak if os.uname().sysname == "Darwin" else peak * 1024
 
 
+def peak_rss_bytes_including_children():
+    """Peak of this process plus the largest child it reaped, in bytes.
+
+    A process-mapped shard spends its memory in the workers, so reporting only
+    the parent would understate it by the number of workers.  ``ru_maxrss`` for
+    children is the maximum any one child reached, which is the right figure for
+    a per-shard receipt: the shard's footprint is the parent plus the workers it
+    ran, not the sum of every worker that ever existed.
+    """
+    self_peak = peak_rss_bytes()
+    children = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    children = children if os.uname().sysname == "Darwin" else children * 1024
+    return self_peak + children
+
+
 # -- the stage contract ------------------------------------------------------------------------
 
 class Stage:
-    """Four methods, no state.  A subclass names itself and nothing else."""
+    """Four methods, no state.  A subclass names itself and nothing else.
+
+    ``worker_kind`` says how one shard spends its extra CPUs: ``"thread"`` for a
+    stage whose per-key work waits on the kernel (file reads, digests), and
+    ``"process"`` for one whose per-key work holds the GIL (parsing, regexp).
+    Threads share one interpreter, so they only pay when the work is I/O; a
+    CPU-bound stage given threads measures slower than one process, which is why
+    the kind is declared here instead of guessed per run.  Either way the merged
+    bytes are the same: both paths emit records in key order.
+    """
 
     name = ""
+    worker_kind = "thread"
 
     def params(self, root, scopes=None):
         """How a CLI ``--root`` becomes this stage's frozen parameters."""
@@ -156,7 +182,13 @@ class HashAudit(Stage):
 
     def record(self, key, root):
         path = Path(root) / key
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            # The plan froze a key that no longer exists.  Recording the gap, not
+            # raising, is what keeps one vanished file from destroying a run over
+            # millions of others; the plan digest still reports the drift.
+            return {"key": key, "kind": "missing"}
         if path.is_symlink():
             return {"key": key, "kind": "symlink", "target": os.readlink(path)}
         if os.path.isdir(path):
@@ -172,9 +204,18 @@ class HashAudit(Stage):
         if not os.path.isfile(path):
             return {"key": key, "kind": "special"}
         checksum = hashlib.sha256()
-        with open(path, "rb") as stream:
-            for chunk in iter(lambda: stream.read(CHUNK), b""):
-                checksum.update(chunk)
+        try:
+            with open(path, "rb") as stream:
+                for chunk in iter(lambda: stream.read(CHUNK), b""):
+                    checksum.update(chunk)
+        except OSError as error:
+            # Same rule as an unreadable directory: the manifest names the gap
+            # instead of claiming a digest it could not compute.  A tree holding
+            # a few root-owned files must not abort an audit of fourteen million,
+            # and a run that reached this key 2h40m in cannot be repeated cheaply.
+            return {"key": key, "kind": "unreadable", "error": error.strerror,
+                    "size": info.st_size, "mtime_ns": info.st_mtime_ns,
+                    "mode": info.st_mode & 0o777}
         return {"key": key, "kind": "file", "sha256": checksum.hexdigest(),
                 "size": info.st_size, "mtime_ns": info.st_mtime_ns,
                 "mode": info.st_mode & 0o777}
@@ -192,6 +233,8 @@ class LeakScan(Stage):
     """
 
     name = "leak-scan"
+    # Each file's record is a regexp sweep of its bytes: pure Python, GIL-bound.
+    worker_kind = "process"
 
     def params(self, root, scopes=None):
         return {"root": str(root), "scopes": list(scopes or leak_scan.DEFAULT_SCOPES)}
@@ -363,6 +406,65 @@ def _ordered_map(function, items, workers, window):
                 pending.append(pool.submit(function, item))
 
 
+def _record_bytes(name, params, key):
+    """One record as a line of canonical JSON, with the key checked.
+
+    Module level so a process pool can reach it: the work has to be picklable,
+    and a closure over a stage object would drag the whole stage across the pipe.
+    """
+    stage = stage_for(name)
+    item = stage.record(key, params)
+    if item.get("key") != key:
+        raise StageError(f"record key mismatch for {key!r}")
+    return canonical(item) + b"\n"
+
+
+def _record_batch(args):
+    """Records for a contiguous run of keys, in key order."""
+    name, params, keys = args
+    return b"".join(_record_bytes(name, params, key) for key in keys)
+
+
+def _batches(keys, size):
+    batch = []
+    for key in keys:
+        batch.append(key)
+        if len(batch) >= size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def _process_map(name, params, keys, workers, batch, window):
+    """Map records over processes, yielding bytes in input order.
+
+    A thread pool cannot speed up a stage whose ``record`` is pure Python: the
+    interpreter lock serialises it, and the measurement says so -- the local-fact
+    scan at eight threads takes the same 19s as at one.  The batch is the unit of
+    transport, not the key, so a million-key stage does not ship a million
+    pickles; ``window`` bounds how many batches are in flight, so the merged
+    output is written as it arrives rather than after the whole shard.
+    """
+    pool = ProcessPoolExecutor(max_workers=workers)
+    try:
+        pending = []
+        iterator = iter(_batches(keys, batch))
+        for item in iterator:
+            pending.append(pool.submit(_record_batch, (name, params, item)))
+            if len(pending) >= window:
+                break
+        while pending:
+            yield pending.pop(0).result()
+            item = next(iterator, None)
+            if item is not None:
+                pending.append(pool.submit(_record_batch, (name, params, item)))
+    finally:
+        # A failed stage must not leave worker processes behind: the caller has
+        # already raised and would otherwise wait for them at interpreter exit.
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 def run_shard(name, run_root, index, threads=None):
     """Hash one shard's key file.  A shard that does not finish stays unsettled."""
     stage = stage_for(name)
@@ -385,23 +487,32 @@ def run_shard(name, run_root, index, threads=None):
                 exclusive=True)
     started, written = time.monotonic(), 0
     threads = threads or available_cpus()
+    params = manifest["params"]
 
-    def record(key):
-        item = stage.record(key, manifest["params"])
-        if item.get("key") != key:
-            raise StageError(f"record key mismatch for {key!r}")
-        return canonical(item) + b"\n"
+    if stage.worker_kind == "process" and threads > 1:
+        # Keys are consumed lazily: a shard of a multi-million-key stage has a
+        # key file measured in gigabytes, and materialising it would put the
+        # whole work list in memory before the first record was written.
+        batch = 256
+        chunks = _process_map(name, params, read_keys(source), threads, batch, threads * 4)
+    else:
+        chunks = _ordered_map(functools.partial(_record_bytes, name, params),
+                              read_keys(source), threads, max(8, threads * 32))
 
     try:
-        checksum = _stream_write(store, directory / "records.jsonl",
-                                 _ordered_map(record, read_keys(source), threads,
-                                              max(8, threads * 32)))
+        checksum = _stream_write(store, directory / "records.jsonl", chunks)
         written = expected["items"]
+        # A process-mapped shard holds its memory in its workers, so the figure
+        # that describes it has to include them; a threaded shard's workers share
+        # this process and are already counted.
+        peak = (peak_rss_bytes_including_children() if stage.worker_kind == "process"
+                else peak_rss_bytes())
         receipt = {"schema": SCHEMA, "stage": name, "shard": index,
                    "shards": manifest["parallelism"]["shards"], "dispatch_id": dispatch,
                    "state": "SUCCEEDED", "items": written, "threads": threads,
+                   "workers": stage.worker_kind,
                    "records_sha256": checksum, "seconds": round(time.monotonic() - started, 3),
-                   "peak_rss_bytes": peak_rss_bytes(), "finished_at": now()}
+                   "peak_rss_bytes": peak, "finished_at": now()}
     except BaseException as error:
         # The shard's outcome is unknown, not failed: partial output on disk is
         # not evidence about the files it never reached.  No retry is automatic.
@@ -451,7 +562,8 @@ def run_stage(name, run_root, jobs=None, threads=None):
             results = list(pool.map(_shard_task, work))
     elapsed = round(time.monotonic() - started, 3)
     return {"stage": name, "run_root": run_root, "shards": len(results), "jobs": jobs,
-            "threads_per_shard": threads, "items": sum(r["items"] for r in results),
+            "threads_per_shard": threads, "workers": stage_for(name).worker_kind,
+            "items": sum(r["items"] for r in results),
             "state": "SUCCEEDED" if all(r["state"] == "SUCCEEDED" for r in results) else "UNKNOWN",
             "wall_seconds": elapsed,
             # Per-shard service time over wall time: >1 means the shards really
@@ -459,7 +571,9 @@ def run_stage(name, run_root, jobs=None, threads=None):
             "cpu_parallelism": round(sum(r["seconds"] for r in results) / elapsed, 2) if elapsed else 0,
             "slowest_shard_seconds": max((r["seconds"] for r in results), default=0),
             # Sum, not max: each shard is its own process, so the peak of the
-            # stage is what the whole set of processes held at once.
+            # stage is roughly what the whole set held at once.  A shard that
+            # mapped its keys over workers already reports them, so this is an
+            # upper bound on the stage's footprint, not an understatement.
             "peak_rss_bytes": sum(r["peak_rss_bytes"] for r in results),
             "receipts": results}
 

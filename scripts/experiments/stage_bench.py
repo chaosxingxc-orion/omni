@@ -46,6 +46,10 @@ def measure(name, root, base, shards, jobs, threads):
             "cpu_parallelism": summary["cpu_parallelism"],
             "slowest_shard_seconds": summary["slowest_shard_seconds"],
             "peak_rss_bytes": summary["peak_rss_bytes"],
+            # How one shard spent its extra CPUs: threads for I/O-bound record
+            # functions, processes for GIL-bound ones.  A curve without this is
+            # not reproducible -- the same shard count means different things.
+            "workers": summary["workers"],
             "jobs": summary["jobs"], "threads": summary["threads_per_shard"],
             "merged_sha256": merged["merged_sha256"],
             "keys_sha256": manifest["determinism"]["keys_sha256"]}

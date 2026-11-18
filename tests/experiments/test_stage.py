@@ -118,6 +118,43 @@ def test_an_unreadable_directory_is_recorded_as_a_gap_not_skipped(tmp_path):
     assert records[-1]["kind"] == "unreadable"
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read any file")
+def test_an_unreadable_file_is_a_gap_and_does_not_abort_the_shard(tmp_path):
+    """One root-owned file must not destroy a run over millions of others.
+
+    The measured tree is 14.28M keys and about 580G; a single EACCES 2h40m in
+    threw the whole shard away.  The directory rule already said a gap is a
+    record; the file rule has to say the same, or an audit's cost is set by the
+    least readable file in the tree.
+    """
+    root = tree(tmp_path / "tree")
+    (root / "b/three.bin").chmod(0o000)
+    try:
+        _, run_root = drive(root, 2)
+    finally:
+        (root / "b/three.bin").chmod(0o644)
+    records = {item["key"]: item for item in
+               map(json.loads, merged_bytes(run_root).splitlines())}
+    assert records["b/three.bin"]["kind"] == "unreadable"
+    assert records["b/three.bin"]["error"] == "Permission denied"
+    # Everything else is still audited: the gap is one record, not the shard.
+    assert records["a/one.bin"]["kind"] == "file" and records["a/one.bin"]["sha256"]
+
+
+def test_a_file_deleted_after_the_plan_is_recorded_as_missing(tmp_path):
+    root = tree(tmp_path / "tree")
+    run_dir = str(tmp_path / "run")
+    stages.plan("hash-audit", str(root), 1, run_dir)
+    (root / "b/three.bin").unlink()
+    stages.run_shard("hash-audit", run_dir, 0, threads=1)
+    stages.merge("hash-audit", run_dir)
+    records = {item["key"]: item for item in
+               map(json.loads, (tmp_path / "run/stages/hash-audit/merged.jsonl")
+                   .read_text().splitlines())}
+    assert records["b/three.bin"]["kind"] == "missing"
+    assert len(records) == 5  # the plan's key count is unchanged: the gap is a record
+
+
 # -- N2: no partial merge -----------------------------------------------------------------------
 
 def test_a_missing_shard_blocks_the_merge(tmp_path):
@@ -251,6 +288,43 @@ def test_available_cpus_respects_the_affinity_mask():
     import os
     assert stages.available_cpus() >= 1
     assert stages.available_cpus() <= len(os.sched_getaffinity(0))
+
+
+# -- the process map: same bytes, real parallelism ------------------------------------------------
+
+def test_batches_cover_the_keys_once_and_in_order():
+    keys = [f"k{index}" for index in range(1000)]
+    batches = list(stages._batches(keys, 256))
+    assert [len(batch) for batch in batches] == [256, 256, 256, 232]
+    assert [key for batch in batches for key in batch] == keys
+
+
+def test_the_process_map_yields_in_input_order(tmp_path):
+    root = leak_tree(tmp_path)
+    params = stages.stage_params("leak-scan", str(root), ["scripts"])
+    keys = stages.stage_for("leak-scan").keys(params)
+    # Threads and processes must agree byte for byte: the split is a timing knob.
+    serial = b"".join(stages._record_bytes("leak-scan", params, key) for key in keys)
+    mapped = b"".join(stages._process_map("leak-scan", params, keys, workers=3, batch=1, window=2))
+    assert mapped == serial
+
+
+def test_a_process_mapped_stage_says_so_in_its_receipt(tmp_path):
+    root = leak_tree(tmp_path)
+    run_dir = str(tmp_path / "run")
+    params = stages.stage_params("leak-scan", str(root), ["scripts"])
+    stages.plan("leak-scan", params, 1, run_dir)
+    receipt = stages.run_shard("leak-scan", run_dir, 0, threads=3)
+    # A threaded stage's memory is this process's; a process-mapped one spends it
+    # in its workers, so the receipt has to say which kind produced the figure.
+    assert receipt["workers"] == "process" and receipt["threads"] == 3
+    assert receipt["peak_rss_bytes"] > 0
+
+
+def test_a_threaded_stage_reports_thread_workers(tmp_path):
+    _, run_root = drive(tree(tmp_path / "tree"), 1)
+    receipt = read_json(Path(run_root) / "stages/hash-audit/shards/000/RECEIPT.json")
+    assert receipt["workers"] == "thread"
 
 
 # -- N5: writes stay in the run root, on local storage ------------------------------------------
