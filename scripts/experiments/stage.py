@@ -57,7 +57,8 @@ def main(argv=None):
     parser.add_argument("--shard", type=int, help="run: single shard index")
     parser.add_argument("--jobs", type=int, default=None,
                         help="run-all: parallel shard processes (default: one per shard, capped at CPUs)")
-    parser.add_argument("--threads", type=int, default=None, help="per-shard worker threads")
+    parser.add_argument("--threads", type=int, default=None,
+                        help="per-shard workers for run, or workers for verify")
     args = parser.parse_args(argv)
     try:
         run_root = stages.local_run_root(args.run_root)
@@ -75,7 +76,7 @@ def main(argv=None):
         elif args.command == "merge":
             result = stages.merge(args.stage, run_root)
         elif args.command == "verify":
-            result = stages.verify(args.stage, run_root)
+            result = stages.verify(args.stage, run_root, args.threads)
         else:
             directory = Path(run_root) / "stages" / args.stage
             result = {name.lower(): read_json(directory / name)

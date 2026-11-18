@@ -315,6 +315,34 @@ def test_verify_detects_a_tampered_merged_file(tmp_path):
         stages.verify("hash-audit", str(run_root))
 
 
+def test_verify_over_workers_gives_the_serial_answer(tmp_path):
+    # Re-hashing is the run's work again, so it is mapped over workers; the answer
+    # must not depend on that.  The tree is small enough that the default width
+    # stays serial, so the parallel path is reached explicitly.
+    _, run_root = drive(tree(tmp_path / "tree"), 2)
+    serial = stages.verify("hash-audit", str(run_root), 1)
+    parallel = stages.verify("hash-audit", str(run_root), 4)
+    assert parallel == {**serial, "verified_at": parallel["verified_at"]}
+    assert parallel["ok"] is True and parallel["checked"] == 5
+
+
+def test_verify_over_workers_still_names_the_changed_file(tmp_path):
+    root = tree(tmp_path / "tree")
+    _, run_root = drive(root, 2)
+    (root / "b/three.bin").write_bytes(b"THREE" * 7)
+    report = stages.verify("hash-audit", str(run_root), 4)
+    assert report["ok"] is False and report["checked"] == 5
+    assert [(item["key"], item["reason"]) for item in report["mismatches"]] == \
+        [("b/three.bin", "record differs from the input")]
+
+
+def test_verify_limits_the_parallel_width_to_the_work(tmp_path):
+    # Forking twenty-four processes to check five records costs more than it saves,
+    # so a plan that small is verified serially unless a width is asked for.
+    _, run_root = drive(tree(tmp_path / "tree"), 1)
+    assert stages.verify("hash-audit", str(run_root))["checked"] == 5
+
+
 # -- the ordered map keeps input order and a bounded window --------------------------------------
 
 def test_the_ordered_map_yields_in_input_order_despite_uneven_work():
@@ -377,10 +405,25 @@ def test_a_process_mapped_stage_says_so_in_its_receipt(tmp_path):
     assert receipt["peak_rss_bytes"] > 0
 
 
-def test_a_threaded_stage_reports_thread_workers(tmp_path):
+def test_the_hash_audit_is_process_mapped(tmp_path):
+    # The kind is a measured claim, not a style choice: hashing small files holds
+    # the interpreter lock in path handling and stat, so threads made this stage
+    # 1.9x slower on the delivery tree.  A receipt that says "thread" would mean
+    # someone re-declared it without re-measuring.
     _, run_root = drive(tree(tmp_path / "tree"), 1)
     receipt = read_json(Path(run_root) / "stages/hash-audit/shards/000/RECEIPT.json")
-    assert receipt["workers"] == "thread"
+    assert receipt["workers"] == "process"
+
+
+def test_the_batch_leaves_the_pool_something_to_do():
+    # A shard of few large files used to become one batch of 256 keys and ran
+    # serially; the batch has to be small enough for the given width to overlap,
+    # and capped so a huge shard does not buffer what it cannot ship.
+    batch = stages._batch_size
+    assert batch(240, 8) == 3          # the case that was serial
+    assert batch(215022, 24) == 256    # the small-file case keeps its old size
+    assert batch(4, 24) == 1           # narrower than one key per worker
+    assert batch(0, 8) == 1            # an empty shard still plans one batch
 
 
 # -- N5: writes stay in the run root, on local storage ------------------------------------------
@@ -508,3 +551,14 @@ def test_verify_re_derives_the_leak_scan_and_its_report(tmp_path):
     assert report["ok"] is False
     assert [(item["key"], item["reason"]) for item in report["mismatches"]] == \
         [("scripts/early.py", "record differs from the input")]
+
+
+def test_verify_over_workers_re_folds_the_leak_scan(tmp_path):
+    # A folding stage must re-fold the records it collected while verifying; if
+    # the parallel path dropped the records the fold digest would not match, so
+    # this is what pins the two jobs together.
+    root = leak_tree(tmp_path)
+    _, run_root = drive_leak(root, 2)
+    serial = stages.verify("leak-scan", str(run_root), 1)
+    parallel = stages.verify("leak-scan", str(run_root), 4)
+    assert parallel["ok"] is True and parallel["report_sha256"] == serial["report_sha256"]

@@ -26,9 +26,11 @@ import heapq
 import json
 import os
 import resource
+import stat
 import time
 import uuid
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from json.decoder import scanstring
 from pathlib import Path
 
 from .config import ConfigError, canonical, digest
@@ -115,12 +117,13 @@ class Stage:
     """Four methods, no state.  A subclass names itself and nothing else.
 
     ``worker_kind`` says how one shard spends its extra CPUs: ``"thread"`` for a
-    stage whose per-key work waits on the kernel (file reads, digests), and
-    ``"process"`` for one whose per-key work holds the GIL (parsing, regexp).
-    Threads share one interpreter, so they only pay when the work is I/O; a
-    CPU-bound stage given threads measures slower than one process, which is why
-    the kind is declared here instead of guessed per run.  Either way the merged
-    bytes are the same: both paths emit records in key order.
+    stage whose per-key work really does wait on the kernel, and ``"process"``
+    for one whose per-key work holds the GIL.  The distinction is narrower than
+    "reads a file": opening, stat-ing and slicing paths all hold the lock, so a
+    stage that reads many small files is GIL-bound despite the I/O, and threads
+    make it slower rather than faster.  Declare it from a measurement on the real
+    tree, not from the shape of the code.  Either way the merged bytes are the
+    same: both paths emit records in key order.
 
     ``folds`` says whether ``report`` needs to see every record at once.  A
     stage that leaves it False never has the merged records materialised, which
@@ -130,7 +133,7 @@ class Stage:
     """
 
     name = ""
-    worker_kind = "thread"
+    worker_kind = "process"
     folds = False
 
     def params(self, root, scopes=None):
@@ -163,6 +166,12 @@ class HashAudit(Stage):
     """
 
     name = "hash-audit"
+    # Measured, not assumed: hashing looks like I/O, but at 93% of the delivery
+    # tree under 2 KiB the record is dominated by path handling and syscalls that
+    # hold the interpreter lock.  One thread hashes 215k files in 10.8s, two to
+    # twenty-four threads take 20.8-21.1s, and twenty-four processes take 1.48s:
+    # threads cost 1.9x and processes gain 7.3x, so this stage is process-mapped.
+    worker_kind = "process"
 
     def keys(self, root):
         root = Path(root)
@@ -203,17 +212,23 @@ class HashAudit(Stage):
         return sorted(found)
 
     def record(self, key, root):
-        path = Path(root) / key
+        # One ``lstat`` decides the kind.  The obvious spelling -- ``is_symlink``,
+        # ``isdir``, ``isfile`` -- re-stats the same inode up to four times, and at
+        # 93% of this tree's files under 2 KiB those syscalls are the record, not
+        # the digest: they cost 7.3s of a 15.0s single-threaded pass over 215k
+        # files.  The mode is already in hand, so the branch takes it instead.
+        path = os.path.join(root, key)
         try:
-            info = path.lstat()
+            info = os.lstat(path)
         except FileNotFoundError:
             # The plan froze a key that no longer exists.  Recording the gap, not
             # raising, is what keeps one vanished file from destroying a run over
             # millions of others; the plan digest still reports the drift.
             return {"key": key, "kind": "missing"}
-        if path.is_symlink():
+        mode = info.st_mode
+        if stat.S_ISLNK(mode):
             return {"key": key, "kind": "symlink", "target": os.readlink(path)}
-        if os.path.isdir(path):
+        if stat.S_ISDIR(mode):
             # Only an unreadable directory is a key, so this either confirms the
             # gap the plan found or reports that it has since been opened up --
             # which is drift, and verification is what notices it.
@@ -223,7 +238,7 @@ class HashAudit(Stage):
             except OSError as error:
                 return {"key": key, "kind": "unreadable", "error": error.strerror}
             return {"key": key, "kind": "directory"}
-        if not os.path.isfile(path):
+        if not stat.S_ISREG(mode):
             return {"key": key, "kind": "special"}
         checksum = hashlib.sha256()
         try:
@@ -237,10 +252,10 @@ class HashAudit(Stage):
             # and a run that reached this key 2h40m in cannot be repeated cheaply.
             return {"key": key, "kind": "unreadable", "error": error.strerror,
                     "size": info.st_size, "mtime_ns": info.st_mtime_ns,
-                    "mode": info.st_mode & 0o777}
+                    "mode": mode & 0o777}
         return {"key": key, "kind": "file", "sha256": checksum.hexdigest(),
                 "size": info.st_size, "mtime_ns": info.st_mtime_ns,
-                "mode": info.st_mode & 0o777}
+                "mode": mode & 0o777}
 
     def verify_record(self, key, record, root):
         return self.record(key, root) == record
@@ -483,6 +498,17 @@ def _batches(keys, size):
         yield batch
 
 
+def _batch_size(items, workers, ceiling=256, per_worker=8):
+    """Keys per task for a process-mapped shard.
+
+    Sized so every worker gets several tasks: a shard of few large files is the
+    case a fixed batch breaks, because the whole shard becomes one task and the
+    pool degenerates to serial.  ``ceiling`` keeps a large shard from holding
+    more finished records in memory than it needs to ship in one piece.
+    """
+    return max(1, min(ceiling, items // (workers * per_worker)))
+
+
 def _process_map(name, params, keys, workers, batch, window):
     """Map records over processes, yielding bytes in input order.
 
@@ -509,6 +535,47 @@ def _process_map(name, params, keys, workers, batch, window):
     finally:
         # A failed stage must not leave worker processes behind: the caller has
         # already raised and would otherwise wait for them at interpreter exit.
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _verify_batch(args):
+    """Verdicts for a batch of ``(key, line)``, in the order given.
+
+    Every stage's ``verify_record`` re-derives the record from the input, which is
+    the same work ``record`` does and the same reason to map it over processes.
+    The line crosses the pipe as bytes and is decoded in the worker: the parent
+    only needs the key to keep the ordering check, and parsing 215k records there
+    costs 1.25s of a 3.6s verification that the pool could be doing instead.
+    """
+    name, params, items = args
+    stage = stage_for(name)
+    return [stage.verify_record(key, json.loads(line), params) for key, line in items]
+
+
+def _verify_map(name, params, batches, workers, window, kind):
+    """``(batch, verdicts)`` in input order, from a process or thread pool.
+
+    Bounded like ``_process_map``: verification of a multi-million-key stage must
+    not queue every record before the first verdict comes back.  ``kind`` is the
+    stage's own ``worker_kind`` -- verification is ``record`` by another route, so
+    it is bound by whatever bounds the record.  A batch travels as ``(key, line)``
+    pairs so the parent can order and count without decoding the record.
+    """
+    pool = (ProcessPoolExecutor if kind == "process" else ThreadPoolExecutor)(max_workers=workers)
+    try:
+        pending = []
+        iterator = iter(batches)
+        for item in iterator:
+            pending.append((item, pool.submit(_verify_batch, (name, params, item))))
+            if len(pending) >= window:
+                break
+        while pending:
+            item, future = pending.pop(0)
+            yield item, future.result()
+            item = next(iterator, None)
+            if item is not None:
+                pending.append((item, pool.submit(_verify_batch, (name, params, item))))
+    finally:
         pool.shutdown(wait=True, cancel_futures=True)
 
 
@@ -540,7 +607,14 @@ def run_shard(name, run_root, index, threads=None):
         # Keys are consumed lazily: a shard of a multi-million-key stage has a
         # key file measured in gigabytes, and materialising it would put the
         # whole work list in memory before the first record was written.
-        batch = 256
+        #
+        # The batch must leave the pool something to hand out.  A fixed 256 is
+        # right for a million small files and wrong for the same bytes in a few
+        # hundred large ones: a 240-key shard became a single task, so eight
+        # workers hashed it one after another (0.875s versus 0.138s at batch 3).
+        # Deriving it from the planned item count keeps both shapes whole, and
+        # the ceiling stops a huge shard from buffering records it cannot ship.
+        batch = _batch_size(expected["items"], threads)
         chunks = _process_map(name, params, read_keys(source), threads, batch, threads * 4)
     else:
         chunks = _ordered_map(functools.partial(_record_bytes, name, params),
@@ -633,19 +707,25 @@ def _iter_records(filename):
             if line.strip():                yield json.loads(line)
 
 
-def _iter_lines(filename):
-    """Yield ``(record, line)`` for each record of a shard, line kept as bytes.
+def _iter_lines(filename, parse=False):
+    """Yield ``(key, line)`` for each record of a shard, line kept as bytes.
 
-    The record is parsed because the merge orders and checks on its key.  The
-    line is handed back untouched: a shard already wrote canonical JSON, so
-    re-encoding every record at merge time buys nothing and costs as much as
-    reading it.
+    The merge orders and checks on the key and hands the line back untouched, so
+    decoding the rest of the record is work nobody reads: ``json.loads`` of all
+    215k lines of the audit cost 1.14s against 0.22s for the key alone.  Canonical
+    JSON sorts its keys, so a record whose key sorts second is parsed the whole
+    way -- the fast path is taken only when the line literally opens with it, and
+    ``parse`` forces the full decode for a stage that folds over records.
     """
     with open(filename, "rb") as stream:
         for line in stream:
             if not line.strip():
                 continue
-            yield json.loads(line), line if line.endswith(b"\n") else line + b"\n"
+            line = line if line.endswith(b"\n") else line + b"\n"
+            if parse or not line.startswith(b'{"key":"'):
+                yield json.loads(line)["key"], line
+            else:
+                yield scanstring(line.decode("utf-8", "surrogateescape"), 8)[0], line
 
 
 def merge(name, run_root):
@@ -701,16 +781,17 @@ def merge(name, run_root):
 
 
 def _merged_records(sources, collected=None):
-    streams = [_iter_lines(source) for source in sources]
+    # Only a folding stage needs the record itself; the others are a byte move
+    # with an ordering check, so the parse stops at the key.
+    streams = [_iter_lines(source, parse=collected is not None) for source in sources]
     try:
         previous = None
-        for record, line in heapq.merge(*streams, key=lambda item: item[0]["key"]):
-            key = record["key"]
+        for key, line in heapq.merge(*streams, key=lambda item: item[0]):
             if previous is not None and key <= previous:
                 raise StageError(f"merged keys are not strictly increasing at {key!r}")
             previous = key
             if collected is not None:
-                collected.append(record)
+                collected.append(json.loads(line))
             yield line
     finally:
         for stream in streams:
@@ -719,13 +800,17 @@ def _merged_records(sources, collected=None):
 
 # -- verify ------------------------------------------------------------------------------------
 
-def verify(name, run_root):
+def verify(name, run_root, threads=None):
     """Re-derive the stage from its inputs and compare.  No receipt is trusted.
 
     A shard receipt says what a process believed when it exited.  Verification
     asks the filesystem again: every key re-enumerated, every file re-hashed, and
     the plan digest re-derived from scratch.  Anything that moved since the run
     is a mismatch, which is exactly what an audit is for.
+
+    Re-hashing every input is the same work the run did, so it is mapped over
+    workers the same way; the parent still walks the merged file in key order to
+    keep the ordering check, the mismatch list and its cap deterministic.
     """
     stage = stage_for(name)
     store, directory = Store(run_root), stage_dir(run_root, name)
@@ -745,20 +830,58 @@ def verify(name, run_root):
     mismatches, checked, previous = [], 0, None
     collected = [] if stage.folds else None
     complete = True
-    for record in _iter_records(directory / "merged.jsonl"):
-        checked += 1
-        if previous is not None and record["key"] <= previous:
-            mismatches.append({"key": record["key"], "reason": "ordering"})
-        previous = record["key"]
-        if collected is not None:
-            collected.append(record)
-        if drift is None and not stage.verify_record(record["key"], record, manifest["params"]):
-            mismatches.append({"key": record["key"], "reason": "record differs from the input"})
-        if len(mismatches) > 20:
-            # The mismatch list is capped, so this pass saw a prefix of the file
-            # and cannot stand in for the fold below.
-            complete = False
-            break
+    # Spreading five records over twenty-four processes costs more in forks than
+    # it saves in work, so the default width follows the plan; an explicit
+    # ``threads`` wins, which is also how the tests reach the parallel path on a
+    # tree small enough to compare against the serial one.
+    planned = manifest["determinism"]["keys"]
+    workers = threads or min(available_cpus(), max(1, planned // 8))
+
+    # The one case a pool cannot help: a drifted tree short-circuits before any
+    # record is re-derived, so this pass only counts and orders what was merged.
+    if drift is not None or workers <= 1:
+        for record in _iter_records(directory / "merged.jsonl"):
+            checked += 1
+            if previous is not None and record["key"] <= previous:
+                mismatches.append({"key": record["key"], "reason": "ordering"})
+            previous = record["key"]
+            if collected is not None:
+                collected.append(record)
+            if drift is None and not stage.verify_record(record["key"], record, manifest["params"]):
+                mismatches.append({"key": record["key"], "reason": "record differs from the input"})
+            if len(mismatches) > 20:
+                # The mismatch list is capped, so this pass saw a prefix of the file
+                # and cannot stand in for the fold below.
+                complete = False
+                break
+    else:
+        batch = _batch_size(manifest["determinism"]["keys"], workers)
+        verdicts = _verify_map(name, manifest["params"],
+                               _batches(_iter_lines(directory / "merged.jsonl"), batch),
+                               workers, workers * 4, stage.worker_kind)
+        try:
+            for group, answers in verdicts:
+                for (key, line), answer in zip(group, answers):
+                    checked += 1
+                    if previous is not None and key <= previous:
+                        mismatches.append({"key": key, "reason": "ordering"})
+                    previous = key
+                    # Only a folding stage reads the record in the parent; the
+                    # verdicts already came back and the bytes have been checked.
+                    if collected is not None:
+                        collected.append(json.loads(line))
+                    if not answer:
+                        mismatches.append({"key": key,
+                                           "reason": "record differs from the input"})
+                    if len(mismatches) > 20:
+                        complete = False
+                        break
+                if not complete:
+                    break
+        finally:
+            # A capped pass stops early; batches already dispatched must not
+            # outlive the call that no longer wants them.
+            verdicts.close()
     report = {"schema": SCHEMA, "stage": name, "ok": drift is None and not mismatches and
               checked == manifest["determinism"]["keys"], "checked": checked,
               "planned": manifest["determinism"]["keys"], "keys_sha256": digests.hexdigest(),

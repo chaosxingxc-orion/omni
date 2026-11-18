@@ -1,4 +1,4 @@
-# Stage 分片并行曲线（2026-11-19）
+# Stage 并行曲线（2026-11-19）
 
 协议说明见[实验基座 · 分片 CPU stage](../engineering/Experiment-Base.md)。本文件只记录实测数字与“改前/改后同摘要”的证据。
 
@@ -7,36 +7,62 @@
 - 输入树：`delivery/s1-round02-knowledge-v1`（3.3 GiB，215,022 个键）。这是真实归档树，不是合成目录。
 - 阶段：`hash-audit`（每键一次 stat + sha256）。
 - 机器：24 个可用 CPU（亲和掩码 ∩ cgroup 配额），数据在本地 ext4，文件全在页缓存中（“warm”）。
-- 每条曲线由 `scripts/experiments/stage_bench.py` 一次跑完四个分片数；`identical_output: true` 表示四个分片数产出的 `merged_sha256` 相同。
-- 耗时只算墙钟：`plan`、`run`、`merge` 分别计时，`wall` 是三者之和加固定开销。不把缓存命中或调用次数当吞吐。
+- 每条曲线由 `scripts/experiments/stage_bench.py` 一次跑完四个分片数（plan → run → merge → verify）；`identical_output: true` 表示四个分片数产出的 `merged_sha256` 相同且每次 `verify` 都 `ok`。
+- 耗时只算墙钟：`plan`、`run`、`merge`、`verify` 分别计时。不把缓存命中或调用次数当吞吐。
 
-## 改前 / 改后对照
+## 最终曲线（全部四项）
 
-四个分片数上 `merged_sha256` 都是 `2ca5e9868d24…`（与改前相同），所以下表是同一答案的耗时变化，不是答案变化。
+四个分片数上 `merged_sha256` 都是 `2ca5e9868d24…`，`verify` 都是 `ok: true, checked: 215022`：这是同一答案的耗时变化，不是答案变化。由 `stage_bench.py` 一次跑完（`identical_output: true`）。
 
-| shards | plan 前→后 | run 前→后 | merge 前→后 | wall 前→后 | 加速比 |
-|---|---|---|---|---|---|
-| 1 | 4.39 → 0.92 | 34.29 → 34.74 | 5.38 → 1.90 | 44.07 → 37.56 | 1.00 |
-| 4 | 4.46 → 0.93 | 10.03 → 10.14 | 5.54 → 1.97 | 20.03 → 13.05 | 2.88 |
-| 16 | 4.58 → 1.00 | 1.82 → 1.85 | 5.58 → 2.03 | 11.98 → 4.88 | 7.70 |
-| 32 | 4.64 → 1.08 | 1.61 → 1.59 | 5.62 → 2.07 | 11.87 → 4.73 | 7.94 |
+| shards | plan | run | merge | verify | wall | run 并行度 |
+|---|---|---|---|---|---|---|
+| 1 | 0.94 | 1.72 | 0.82 | 2.55 | 6.03 | 1.0 |
+| 4 | 0.95 | 1.31 | 0.90 | 2.53 | 5.68 | 2.44 |
+| 16 | 0.94 | 1.25 | 0.97 | 2.52 | 5.69 | 10.89 |
+| 32 | 1.06 | 1.17 | 0.98 | 2.53 | 5.75 | 16.35 |
 
-“前”取自 pass 2（同一棵树、同一组分片数，全部 warm），“后”取自 pass 4（plan 与 merge 改写之后）。两遍的 `run` 基本不变，说明改的确实只有两个固定成本。
+改动前同一棵树、同一分片数：`wall` 44.07 / 20.03 / 11.98 / 11.87s。现在整条流水线（含 verify）在任何分片数下都是 ~5.7s：`shards=1` 从 44.07 到 6.03（7.3 倍），`shards=32` 从 11.87 到 5.75（2.1 倍），曲线已经基本拉平——继续加核不再缩短墙钟，剩下的是三遍全树遍历（plan 列键、run 记录、verify 重算），每遍都要读同一批 inode。
 
-改前的结构问题：`plan` 与 `merge` 在四个分片数上几乎不动（4.4s / 5.5s），而 `run` 从 34s 掉到 1.6s。分片越多，固定成本占比越高——32 分片时 merge 是 run 的 3.5 倍，继续加核不会更快。
+`run` 只从 1.72s 走到 1.17s，因为 `shards=1` 已经拿到全部 24 个进程 worker——分片与线程是两个正交旋钮，`shards` 加的是“分片之间”的并行，分片内部由 `--threads` 决定。`verify` 同理，几乎不随 `shards` 变化，因为它只读合并文件、自己按 `--threads` 映射。
 
-改后残余：32 分片 `merge` 2.07s，其中 `json.loads` 约 1.23s，是键序检查本身需要的解析，不是浪费；`plan` 1.08s 是一次不可省的全树遍历（排序只占 0.15s）。
+## `worker_kind` 是实测声明，不是风格选择
 
-### 改了什么
+`hash-audit` 的每键工作看起来像 I/O（读文件），最初声明为 `"thread"`。实测否定：
 
-1. **merge 搬运字节而不是重建。** 分片文件已经是 `canonical(record)+"\n"`，且摘要已对回执核验过，所以 k 路归并直接按稳定键序写出分片自己的行；解析只保留给键序检查。原先对每条记录再跑一次 `canonical()`（1.86s / 32 分片，等价于把已规范的字节重新编码）被删掉。
-2. **`folds` 契约去掉第三遍读。** 需要整份折叠的 stage 声明 `folds = True`，merge 把流过的记录直接交给 `report()`；不折叠的 stage（如 `hash-audit`）从不物化合并记录——这也是百万级键审查内存有界的原因。改前 `hash-audit` 的 `report()` 返回 `None`，却仍然把 215k 条记录全部读进内存只为丢弃（1.34s）。
-3. **`plan` 的键遍历不再构造 `Path`。** `os.walk` 已经返回由 root 拼出的路径，`Path(directory, name).relative_to(root)` 每个文件分配一对 Path 对象；215k 文件上它占 3.9s 遍历中的 3.5s。改成字符串切片后遍历 0.30s，键逐字节相同。
-4. **`verify` 从自己那一遍折叠。** 只有超过 20 条不匹配而被截断的那一遍才会重读，因为部分折叠不是答案。
+| workers | threads（`shards=1`） | processes（`shards=1`） |
+|---|---|---|
+| 1 | 20.72 | 20.23 |
+| 2 | 34.14 | — |
+| 4 | 33.96 | 5.53 |
+| 8 | 34.02 | 3.23 |
+| 24 | 34.82 | 1.93 |
 
-## `worker_kind` 的效果（leak-scan）
+线程比单线程**慢 1.7 倍**，进程 10.5 倍加速。原因在树的形状：93.34% 的文件小于 2 KiB，记录成本主要是 `open`/`lstat`/路径切片这些持有解释器锁的调用，不是读字节。结论写进代码注释与 `worker_kind = "process"`，并由 `test_the_hash_audit_is_process_mapped` 钉住——回执里出现 `"thread"` 就说明有人没重新测量就改了声明。
 
-`leak-scan` 每键一次纯 Python 正则扫描，持有 GIL，线程帮不上忙，所以声明 `worker_kind = "process"`。分片曲线会低估它——`run_stage` 把 CPU 均分给各分片，`shards=1` 也已经拿到全部 24 个 worker。直接扫线程数才说明问题（6811 个文件的仓库，`merged_sha256` 三点相同 `347e580e0431…`）：
+## 逐项改了什么（每项都单独测过）
+
+1. **`record()` 一次 `lstat` 判类型。** 原来写成 `is_symlink` / `isdir` / `isfile`，同一 inode 被 stat 最多四次；215k 文件下单线程 `record` 15.05s → 7.71s，输出逐字节不变（4000 键与全部 215,022 条合并行零 mismatch）。`mode` 本来就在手上，分支直接读它。
+2. **批大小由计划键数推导。** 固定 `batch=256` 让 240 键的分片变成一个任务，8 个 worker 退化成串行：0.875s（batch 256）对 0.138s（batch 3）。`_batch_size(items, workers)` = `min(256, items // (workers*8))`，同时给大分片设上限，避免缓冲发不出去的记录。
+3. **merge 只解析键。** 合并是按稳定键序搬运分片自己的行，键以外的字节没人读；`json.loads` 215k 行 1.14s 对 `scanstring` 只取键 0.22s，merge 1.87s → 0.81s。规范 JSON 键有序，所以只有行首真的是 `{"key":"` 时走快路径，`folds` 的 stage 仍强制整条解析。
+4. **verify 用同一套 worker 机制重算。** `verify_record` 就是“再算一遍 record”，所以和 run 一样映射到进程池；父进程仍按文件序走键，负责键序检查、20 条上限与 `checked` 计数，因此答案与串行完全一致（`test_verify_over_workers_gives_the_serial_answer`）。父进程只解析键，把行字节交给 worker 解码（省 1.25s）。
+5. **原 `plan` / `merge` / `folds` 三项（上一轮）：** merge 搬运字节而不是重建（1.86s 的重复 `canonical()` 删除）；`folds` 契约去掉第三遍读（1.34s 的无用物化删除）；`plan` 的键遍历不再构造 `Path`（3.9s → 0.30s，键逐字节相同）。
+
+### verify 的宽度曲线（215,022 键，`shards=1` 的运行目录）
+
+| threads | verify |
+|---|---|
+| 1 | 10.91 |
+| 2 | 6.19 |
+| 4 | 4.03 |
+| 8 | 2.86 |
+| 16 | 2.60 |
+| 24 | 2.62 |
+
+串行 10.91s → 24 路 2.62s（4.2 倍），并已进入收益平台。默认宽度取 `min(available_cpus(), keys // 8)`：5 条记录不值得 fork 24 个进程，而显式 `--threads` 仍然可以强制并行（`test_verify_over_workers_gives_the_serial_answer` 与 `test_verify_limits_the_parallel_width_to_the_work` 分别钉住这两侧）。
+
+## `worker_kind` 的另一端（leak-scan）
+
+`leak-scan` 每键一次纯 Python 正则扫描，同样持有 GIL，声明 `worker_kind = "process"`。分片曲线会低估它——`run_stage` 把 CPU 均分给各分片，`shards=1` 也已经拿到全部 24 个 worker。直接扫线程数才说明问题（6811 个文件的仓库，`merged_sha256` 三点相同 `347e580e0431…`）：
 
 | threads | run | wall |
 |---|---|---|
@@ -54,7 +80,7 @@ python3 scripts/experiments/stage_bench.py --stage hash-audit \
     --shards 1,4,16,32 --output /var/tmp/stagebench/curve.json
 ```
 
-输出含每个点的 `plan/run/merge/wall` 秒数、`cpu_parallelism`（各分片服务时间之和 / 墙钟）、`peak_rss_bytes`、`workers`、`merged_sha256`、`keys_sha256`，以及相对 `shards=1` 的 `speedup_vs_single`。任一 `merged_sha256` 不一致时脚本以非零退出，曲线不作数。
+输出含每个点的 `plan/run/merge/verify/wall` 秒数、`cpu_parallelism`（各分片服务时间之和 / 墙钟）、`peak_rss_bytes`、`workers`、`merged_sha256`、`keys_sha256`、`verify_ok`、`verify_checked`，以及相对 `shards=1` 的 `speedup_vs_single`。任一 `merged_sha256` 不一致或任一 `verify_ok` 为假时，`identical_output` 为假、脚本以非零退出，曲线不作数。
 
 `run_root` 必须是本地文件系统：`stage_bench.py` 与 `stage.py` 都在写第一字节前拒绝共享/网络/只读挂载。
 

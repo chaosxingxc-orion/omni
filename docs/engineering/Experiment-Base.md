@@ -59,7 +59,7 @@ python3 scripts/experiments/stage.py verify  --stage hash-audit --run-root R
 
 一个 stage 只需声明五件事，不持有状态：`params(root, scopes)`（`--root` 如何变成冻结参数）、`keys(params)`（稳定字符串键，顺序无关，由驱动排序）、`record(key, params)`（单键的 JSON 记录，必须含 `key`）、`verify_record(key, record, params)`（回到输入重算，**不接受**记录自称的结果）、`report(records, params)`（整份折叠成答案，或返回 `None` 表示记录流本身就是答案）。
 
-两个声明决定怎么并行：`worker_kind` 为 `"thread"`（单键工作等内核：读文件、算 sha256）或 `"process"`（单键工作是纯 Python：解析、正则）；`folds` 为 `True` 时 `report` 需要看全部记录，merge 直接把流过的记录交给它，不再重读合并文件，为 `False` 时合并记录从不在内存里物化（百万级键的审查因此内存有界）。现有实现：`hash-audit`（`thread`，不折叠）与 `leak-scan`（`process`，折叠）。
+两个声明决定怎么并行：`worker_kind` 为 `"thread"` 或 `"process"`——**按实测声明，不按代码形状猜**。`open`、`stat`、路径切片都持有解释器锁，所以“读很多小文件”的 stage 是 GIL 受限的：`hash-audit` 的 93% 文件小于 2 KiB，24 线程比单线程慢 1.7 倍，24 进程快 10.5 倍，因此它是 `process`。`folds` 为 `True` 时 `report` 需要看全部记录，merge 直接把流过的记录交给它，不再重读合并文件，为 `False` 时合并记录从不在内存里物化（百万级键的审查因此内存有界）。现有实现：`hash-audit`（`process`，不折叠）与 `leak-scan`（`process`，折叠）；回执里的 `workers` 字段记录当时的声明，`test_the_hash_audit_is_process_mapped` 阻止无测量改回 `thread`。
 
 不变量由 `tests/experiments/test_stage.py` 固定，改动 stage 必须保持：
 
@@ -69,7 +69,7 @@ python3 scripts/experiments/stage.py verify  --stage hash-audit --run-root R
 4. 任一分片不是 `SUCCEEDED` 时 merge 拒绝整个 stage，不产出缺一片的文档；失败分片记 `UNKNOWN` 而非 `FAILED`，不自动重发。
 5. 所有写入经 `Store` 限制在 `run_root` 内，且 `run_root` 必须是已验证的本地文件系统：`local_run_root` 拒绝共享/网络/只读挂载，`stage.py` 与 `stage_bench.py` 都走它。
 
-`run-all` 每个分片一个进程，`--threads` 均分 `available_cpus()`（亲和掩码 ∩ cgroup 配额，不看 `nproc`），所以 `jobs * threads` 不超配额。merge 只搬运各分片已写好的规范 JSON 行，按稳定键序交错，不重新编码；因此单分片时 `merged.jsonl` 与分片文件完全相同，摘要也只取决于分片内容、与完成先后无关。实测曲线与“改前/改后同摘要”的证据见[stage 并行曲线](../results/2026-11-19-stage-parallelism-curve.md)。
+`run-all` 每个分片一个进程，`--threads` 均分 `available_cpus()`（亲和掩码 ∩ cgroup 配额，不看 `nproc`），所以 `jobs * threads` 不超配额。`process` 型 stage 的批大小由计划键数推导（`min(256, items // (workers*8))`）：固定批大小会把“少量大文件”的分片压成一个任务而退化成串行，上限则防止大分片缓冲发不出去的记录。merge 只搬运各分片已写好的规范 JSON 行，按稳定键序交错，不重新编码，键以外的字节不解析；因此单分片时 `merged.jsonl` 与分片文件完全相同，摘要也只取决于分片内容、与完成先后无关。`verify` 用同一套 worker 机制重算每条记录（`verify_record` 就是“再算一遍 `record`”），父进程仍按文件序做键序检查、20 条不匹配上限与计数，所以答案与串行逐字节相同；默认宽度取 `min(available_cpus(), keys // 8)`，小计划不值得 fork。实测曲线与“改前/改后同摘要”的证据见[stage 并行曲线](../results/2026-11-19-stage-parallelism-curve.md)。
 
 新增 stage 只在 `STAGES` 注册表登记，不改驱动；需要新并行语义时改协议本身并补测试，不在实验里另起一套。
 
