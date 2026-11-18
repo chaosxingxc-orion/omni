@@ -75,6 +75,27 @@ python3 scripts/experiments/stage.py verify  --stage hash-audit --run-root R
 
 新增 stage 只在 `STAGES` 注册表登记，不改驱动；需要新并行语义时改协议本身并补测试，不在实验里另起一套。
 
+## 模型适配器（`schema_version: 2`）
+
+配置里唯一还写死模型的地方是训练代码中的字面量：词表大小、LoRA 目标模式、冻结塔、decoder 层类与层数、processor 类、服务身份。这些现在由**每个模型一份 `ModelAdapter` 声明**提供，实验配置只写模型 id。
+
+```bash
+python3 scripts/experiments/model_adapter.py list
+python3 scripts/experiments/model_adapter.py describe qwen3-omni-30b-a3b-instruct
+python3 scripts/experiments/model_adapter.py check qwen3-omni-30b-a3b-instruct --checkpoint <本地权重目录>
+```
+
+九项能力各自是闭集字段（`tools/experiments/model_adapters/contract.py`）：`identity`（含 `trainable_prefix`）、`vocab_size`、`processor`、`load_trainable`、`lora_targets`（`include`/`exclude` 正则）、`frozen_modules`、`checkpointable_layers`（`pattern`/`count`）、`forward_contract`（`use_remove_padding`/`ulysses_parallel_size`/`param_dtype`/`reduce_dtype`/`mrope_section`）、`serving`（`engine`/`model`/`thinking`），外加声明的组件参数 `params`。要加新事实就改契约并补测试，不塞进已有字段——一个字段两种含义会让两个实验看起来相同。
+
+- **只声明，不执行**：契约不 import torch/transformers/peft/vllm，CPU-only 主机即可解析和比较，`test_the_adapters_import_without_a_model_runtime` 固定这一点。
+- **解析期查表**：`experiment.model` 在 `load_config` 里查显式注册表（`REGISTRY`，不扫目录），未注册 id 在写任何 run 目录前报错并列出已注册 id。`_template.py` 是不注册的复制模板，占位符永远不会被解析成“已批准的模型”。
+- **冻结进摘要**：适配器导出（canonical JSON）冻结为 `experiment.model_identity`（`adapter`/`digest`/`declaration`），改动任一声明事实都会改变 `config_sha256`，已准备实验因此拒绝复用——与“配置不能原位漂移”同一条纪律。`model_params` 被解析结果替换，不留在快照里，读 `CONFIG.json` 的人看到的是实际使用的事实。
+- **thinking 一致性**：`experiment.thinking` 必须与适配器声明一致，矛盾在解析期报错，不默默切换。
+- **v1 逐字节兼容**：`schema_version: 1` 的封存配置仍只要求 `experiment.model` 非空，不走注册表，也不接受 `model_params`；已封存证据不追改。
+- **`check` 只声称两个文件能证明的事**：从 `config.json` 与 `model.safetensors.index.json` 重算架构、model_type、thinker 词表、decoder 层数、`mrope_section`、冻结模块前缀和 LoRA 命中/排除；`processor`、`serving`、`load_trainable` 是运行时事实，报 `"ok": null` 并注明“不可从 checkpoint 文件推导”，不用绿勾冒充验证。对 `qwen3-omni-30b-a3b-instruct` 的 30B 权重实测 `mismatches: []`（0.14 s，只读）。
+
+**未实现（明确标记）**：计划里的“分层并行配额”（按组件声明并行度）**没有实现**，因为当前没有任何消费者读取它；交一个没人读的字段比缺字段更糟。计划列的其余字面量清除点（`implementation/worker_dp8.py`、`abi_probe.py`、`diagnostic_index.py` 及 6 处 `152064`）位于 `delivery/system-rl-transition-v1/jev-system-rl/implementation/`，不在本公共仓，迁移是独立后续轮次，本期**未完成**。
+
 ## 固定镜像与部署
 
 复用 [release 构建工具](../../docker/saea-base/release/README.md)，不在线升级基础依赖，不复制模型、数据或整棵历史工作目录到新实验。外部源码挂载只读，配置与数据只读，输出/日志/缓存/临时目录显式挂入获准共享根。
