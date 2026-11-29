@@ -32,7 +32,8 @@ def wait_for_start(bundle,steps,period):
         if result['passed'] or result['exit_code'] is not None:return result
         stage,name=result['waiting_for'].rsplit(' ',1)
         h=bundle/'hot';cohort=h/'windows'/name/'cohort'
-        target={'rollout intent':cohort/'RESIDENT-GENERATION-INTENT.json',
+        target={'resident ready':h/'resident'/'READY.json',
+                'rollout intent':cohort/'RESIDENT-GENERATION-INTENT.json',
                 'closed command':h/'resident/results'/name/'CLOSED.json',
                 'first generated recording':cohort/'groups'}[stage]
         folder=target if stage=='first generated recording' else target.parent
@@ -40,7 +41,7 @@ def wait_for_start(bundle,steps,period):
         fd=lib.inotify_init1(os.O_CLOEXEC)
         if fd<0:raise OSError(ctypes.get_errno(),'inotify_init1')
         try:
-            for directory in {h,folder}:
+            for directory in ({h,folder} if h.is_dir() else {folder}):
                 if lib.inotify_add_watch(fd,bytes(directory),0x80|0x100)<0:
                     raise OSError(ctypes.get_errno(),'inotify_add_watch')
             if stage=='first generated recording' and folder==target:
@@ -58,6 +59,10 @@ def audit(bundle, steps):
     demand(steps>0,'positive number of startup updates required')
     cfg=data(bundle/'TRAIN.local.json');h=bundle/'hot';ex=h/'resident'
     demand(cfg['generation']['rollout_backend']=='resident_hf' and Path(cfg['hot'])==h,'wrong actor or hot root')
+    if not (ex/'READY.json').is_file():
+        exitfile=h/'EXIT.json'
+        return dict(run=cfg['name'],passed=False,waiting_for='resident ready 000000',updates=[],
+                    exit_code=data(exitfile)['exit_code'] if exitfile.exists() else None)
     owner=data(ex/'OWNER.json');ready=data(ex/'READY.json')
     pinned(ready['owner_ref'],ex/'OWNER.json')
     peers=owner['objects'];run=cfg['continuous_actor']['run_id']

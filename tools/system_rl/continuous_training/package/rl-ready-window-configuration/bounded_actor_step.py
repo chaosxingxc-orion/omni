@@ -13,7 +13,7 @@ def actor_batch_geometry(adapted, profile):
     if not profile:
         yield
         return
-    if profile!='single_clip_compact_qo_v1':
+    if profile not in ('single_clip_compact_qo_v1','single_clip_grouped_base_qo_v1'):
         raise ValueError('unknown actor batch arithmetic')
     def inner(m):
         while type(m).__name__ in ('CheckpointWrapper','FullyShardedDataParallel'):
@@ -66,6 +66,11 @@ def actor_batch_geometry(adapted, profile):
                                     (0,0,lo,x.shape[1]-hi)) for i,(lo,hi) in enumerate(layout[1])],dim=0)
         return forward
     with ExitStack() as stack:
+        if profile=='single_clip_grouped_base_qo_v1':
+            from retained_kv_candidate import attach
+            layers=list(range(len(body.model.layers)))
+            for proj in ('q_proj','o_proj'):
+                stack.callback(attach(body.model,layers,side='hf',unwrap=inner,training_vjp=True,projections=(proj,)))
         stack.callback(body.register_forward_pre_hook(capture,with_kwargs=True).remove)
         replace(stack,tower,audio)
         for layer in body.model.layers:
@@ -117,7 +122,8 @@ def validate_auxiliary(snapshot, spec):
     coefficients={term for term,value in snapshot['auxiliary_coefficients'].items() if value}
     if not coefficients:
         return False
-    if (coefficients!={'S1_presence'} or snapshot['target_nodes']!=['S1']
+    expected={('S1',):'S1_presence',('S2',):'S2_values'}.get(tuple(snapshot['target_nodes']))
+    if (expected is None or coefficients!={expected}
             or not spec.get('formal_sampled') or not spec.get('continuous_actor')
             or not spec.get('actor_batch') or spec['generation']['runtime'].get('first_wave_forward')):
         raise ValueError('configured auxiliary objective is unsupported by actor batch geometry')

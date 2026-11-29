@@ -54,9 +54,10 @@ def next_window(spec,hot,seq,last_closed,last_ref,prior,policy_ref,zero_refs):
     g=spec['generation'];dataset=read(g['dataset_ref']);width=dataset['specification']['queries_per_cohort']
     start=g.get('start_recording',0)+seq*width
     command=dict(run_id=spec['continuous_actor']['run_id'],sequence=seq,previous_close_sha256=last_closed['sha256'])
-    if start==dataset['count']:
+    if seq==(dataset['count']-g.get('start_recording',0)+width-1)//width:
         return dict(command,action='end')
-    require(0<=start and start+width<=dataset['count'],'sampled population or cursor changed')
+    width=min(width,dataset['count']-start)
+    require(0<=start and width>0,'sampled population or cursor changed')
     root=hot/'windows'/f'{seq:06d}';cohort=root/'cohort'
     config=read(g['input_template_ref'])
     require(config['sampling']==dataset['sampling'] and config['screen_ref']==dataset['screen_ref'],'different preparation template')
@@ -93,7 +94,7 @@ def next_window(spec,hot,seq,last_closed,last_ref,prior,policy_ref,zero_refs):
     config['capture']['official_source_config_ref']=write(root/'LOCAL-OFFICIAL.json',official)
     with generation_sources(spec) as runtime:
         from fresh_adapter import scope
-        with scope(cohort_source=runtime['cohort_source']) as original,live_policy(dict(version=actual,step=step,checkpoint_ref=last_ref,model=g['model']['name'])):
+        with scope(cohort_source=runtime['cohort_source']) as original,live_policy(dict(version=actual,step=step,checkpoint_ref=last_ref,model=g['model']['name'],node=config['sampling']['node'])):
             from cohort_io import HERE
             source_root=Path(spec['capture_mounts']['logical_roots']['cold'])
             # The copied parent pins retain their original logical paths. Verify

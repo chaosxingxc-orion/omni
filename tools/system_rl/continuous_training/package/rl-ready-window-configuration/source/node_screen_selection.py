@@ -26,6 +26,15 @@ def outcome_mix(sampling):
 
 
 def panel_binding(pool,sampling):
+    if pool['node']=='S2':
+        require(pool['schema']=='node-panel-selection-v1' and sampling==pool['sampling']
+                and sampling['node']=='S2' and sampling['split']==pool['split']=='TRAIN'
+                and sampling['schema']=='frozen-slot-branch-sampling-v1' and sampling['replacement']=='forbid'
+                and (pool['population_scope']=='frozen_S1_TRAIN_type_branches' or (pool['population_scope']=='measured_S2_TRAIN_stratified' and pool['measured_sample_ref']==sampling['measured_sample_ref'] and sampling['purpose']=='train')) and pool['sealed'] is True
+                and pool['synthetic_fixture'] is False and sampling['sample_count']==pool['population']>0
+                and sampling['pool_version']==pool['version']==pool['inputs_ref']['sha256']
+                and sampling['system_version']==pool['system_version'], 'invalid frozen S2 branch population')
+        return
     require(pool['schema']=='node-panel-selection-v1' and pool['node']==sampling['node']=='S1'
         and pool['sealed'] is True and pool['synthetic_fixture'] is False and sampling==pool['sampling']
         and pool['split']==sampling['split']=='TRAIN' and pool['population_scope']=='frozen_recording_fold_panel'
@@ -196,7 +205,9 @@ def phase_inputs(source,phase,pool):
     panel=pool['schema']=='node-panel-selection-v1'
     if panel:panel_binding(pool,source['sampling'])
     require((panel or pool['schema']=='node-screen-selection-v1') and phase['rollout_scope']=='node'
-        and phase['target_nodes']==[pool['node']]==(['S1'] if panel else ['P']) and source['screen_ref']==release
+        and phase['target_nodes']==[pool['node']] and pool['node'] in (('S1','S2') if panel else ('P',))
+        and (source['screen_ref']==release if pool['node']!='S2' else
+             pool['frozen_upstream_ref']==release and read(source['screen_ref'])==pool)
         and phase['frozen_upstream_release']==release['sha256']
         and pool['version']==pool['inputs_ref']['sha256']==source['sampling']['pool_version']
         and pool['system_version']==source['sampling']['system_version'],

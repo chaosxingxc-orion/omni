@@ -35,7 +35,7 @@ def produce(worker,adapted,spec,command,hot,rank,world,live,sealed):
                run_id=command['run_id'],sequence=command['sequence'],boot_id=spec['boot_id'])
     agree(owner)
     groups=plan['draws'];G=learning['kernel']['G']
-    require(len(groups)%world==0 and G>0 and len({d['draw_index'] for d in groups})==len(groups)
+    require(groups and G>0 and len({d['draw_index'] for d in groups})==len(groups)
             and len({d['group_id'] for d in groups})==len(groups),'invalid FSDP recording roster')
     def reserve():
         if rank==0:
@@ -55,37 +55,68 @@ def produce(worker,adapted,spec,command,hot,rank,world,live,sealed):
             cap=load(runtime['capture_source'],'resident_capture')
             proto=load(sealed('capture_protocol.py'),'resident_draw_protocol')
             cfg=config['capture'];profile=read(cfg['profile_ref'])
-            parse=make_parser(cfg['screened_s1_parser_refs'])
+            node=config['sampling']['node']
+            parse=make_parser(cfg['screened_s1_parser_refs'],node=node)
             cache=cap.PreparedPacketCache(worker.processor,runtime['prepared_cache_bytes'])
             eos=collectively(lambda:text_eos_ids(adapted.get_base_model(),worker.tokenizer))
             mapping=read(read(root/'CONSUMER.json')['recording_map_ref'])
             origins={r['recording_ref_id']:r for r in mapping['records']}
             with sources(config) as (official,_):
-                for d in groups[rank::world]:
+                verify=command['sequence']==0 and spec['generation'].get('first_window_same_action') is True
+                items=[];observed=[]
+                for offset in range(0,len(groups),world):
+                    owned=offset+rank<len(groups)
+                    d=groups[offset+rank if owned else offset]
+
                     def prepare():
                         rec=d['record'];gold=annotation(d,official);origin=origins[rec['recording_ref_id']]
                         snap=clock['groups'][d['group_id']]['snapshot']
                         packet=node_screen_packet(d,snap,gold,origin)
-                        require(packet['stage']=='S1','unexpected node in resident S1 rollout')
-                        packets=[]
-                        for i in range(G):
-                            eid=d['group_id']+':e'+str(i)
-                            seed=int(cap.digest(dict(seed=cfg['seed'],draw=d['draw_index'],replicate=i,
-                                                     node='S1',branch=packet['branch']))[:15],16)
-                            identity=dict(group_id=d['group_id'],episode_id=eid,node='S1',fold=packet['branch'],
-                                          attempt_id=eid,replicate=i,seed=seed,parents=[],run_id=plan['version'],
-                                          boot_id=spec['boot_id'],query_id=rec['sample_id'],split='TRAIN')
-                            packets.append(proto.resident_packet(packet,profile,identity))
+                        require(packet['stage']==node and snap['target_nodes']==[node],'unexpected resident slot target')
+                        packets=[proto.resident_draw_packet(packet,profile,d,i,cfg['seed'],plan['version'],spec['boot_id'])
+                                 for i in range(G)]
                         gd=root/'groups'/str(d['draw_index'])
-                        assets=cap.wire_assets(packets[0],origin,gd)
+                        assets=cap.wire_assets(packets[0],origin,gd) if owned else None
                         return gd,packets,cache.prepare(packets[0]),gold,assets
                     gd,packets,prepared,gold,assets=collectively(prepare)
                     def bound(value):
                         agree(value);return value
-                    group=generate_recording(worker,adapted,packets,prepared,eos_ids=eos,agree_limits=bound,
+                    if not owned:
+                        # Match every FSDP forward with the donor input. Its local generator is
+                        # independent and discarded; publish no packets, actions or charge.
+                        from actor_local_rollout import sample_wire_group
+                        sample_wire_group(worker,adapted,prepared,packets,eos_ids=eos,agree_limits=bound)
+                        group=None
+                    else:
+                        group=generate_recording(worker,adapted,packets,prepared,eos_ids=eos,agree_limits=bound,
                            actor_receipt=dict(owner,query_draw_id=d['query_draw_id']),policy=policy,
                            parse=parse,annotation=gold,assets=assets,normalize=cap.normalized)
-                    collectively(lambda:write(gd/'GENERATED.json',group))
+                    if verify:
+                        from validate_npu import inputs_for
+                        dev=next(worker.actor.actor_module.parameters()).device
+                        for episode in group['episodes']:
+                            call,=episode['calls']
+                            items.append(inputs_for(prepared,call['token_ids'],adapted,dev))
+                            observed.append(call['behavior_logprobs'])
+                    collectively(lambda:write(gd/'GENERATED.json',group) if owned else None)
+                if verify:
+                    import math,torch
+                    import torch.distributed as dist
+                    from actor_local_rollout import sampling_mode
+                    from reference_batch import collate
+                    from bounded_actor_step import compact_scores
+                    micro=spec['actor_batch']['microbatch_per_card']
+                    require(len(items)==micro and len(items)*world==len(groups)*G,'alignment needs a full configured microbatch per rank')
+                    with sampling_mode(worker.actor.actor_module):
+                        actual=compact_scores(worker.actor,collate(items,worker.tokenizer.pad_token_id)).float().cpu()
+                    diffs=[abs(a-b) for row,old in zip(actual,observed,strict=True)
+                           for a,b in zip(row[:len(old)].tolist(),old,strict=True)]
+                    local=max(diffs) if diffs and all(map(math.isfinite,diffs)) else float('inf')
+                    values=[None]*world;dist.all_gather_object(values,local)
+                    require(max(values)<=spec['generation']['same_action_max_abs'],'first-window same-action difference: '+str(values))
+                    collectively(lambda:write(root/'SAME-ACTION.json',dict(max_abs=max(values),by_rank=values,
+                          actor_batch=spec['actor_batch'],owner=owner,groups=len(groups),node=node)) if rank==0 else None)
+
             collectively(lambda:cap.close_generation(root,plan) if rank==0 else None)
     result=collectively(lambda:generation_result(root,None) if rank==0 else None)
     import torch.distributed as dist

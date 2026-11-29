@@ -11,7 +11,7 @@ def digest(value):
 
 def bind_draw(packet,prompt_ids,draw,text,policy_version,actor_receipt,parse):
     wire=packet['wire']; rid=packet['request_id'];tokens=draw['token_ids'];scores=draw['behavior_logprobs']
-    if (packet['stage']!='S1' or packet['source_binding']['split']!='TRAIN'
+    if (packet['stage'] not in ('S1','S2') or packet['source_binding']['split']!='TRAIN'
             or wire['seed']!=draw['seed'] or digest(wire)!=packet['wire_sha256']
             or actor_receipt.get('backend')!='resident_hf' or actor_receipt['policy_version']!=policy_version
             or not isinstance(policy_version,str) or not policy_version or not rid
@@ -58,9 +58,12 @@ def generate_recording(worker, adapted, packets, prepared, *, eos_ids, agree_lim
     if (actor_receipt['backend']!='resident_hf' or not owner or not actor_receipt['checkpoint_sha256']
             or type(actor_receipt['step']) is not int or actor_receipt['step']<0
             or [i['replicate'] for i in ids]!=list(range(len(ids)))
-            or any(i['node']!='S1' or i['split']!='TRAIN' or i['parents']!=[]
+            or any(i['node']!=p['stage'] or i['node'] not in ('S1','S2') or i['split']!='TRAIN'
+                   or (i['node']=='S1' and (i['parents']!=[] or i['fold']!=p['branch']))
+                   or (i['node']=='S2' and (i.get('slot_type')!=p['branch'] or i['fold'] is not None
+                       or i['parents']!=[p['frozen_s1_request_id']] or p['allowed_types']!=[p['branch']] ))
                    or i['group_id']!=gid or i['episode_id']!=gid+':e'+str(i['replicate'])
-                   or i['query_id']!=p['sample_id'] or i['fold']!=p['branch']
+                   or i['query_id']!=p['sample_id']
                    or i['seed']!=p['wire']['seed'] or digest(p['wire'])!=p['wire_sha256']
                    or p['source_binding']['reference_id']!=annotation['recording_ref_id']
                    for i,p in zip(ids,packets,strict=True))

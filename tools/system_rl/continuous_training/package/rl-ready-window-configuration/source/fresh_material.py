@@ -29,7 +29,7 @@ def node_screen_packet(draw, snapshot, annotation, origin):
     record=draw['record']
     observation=read(record['screen_observation_ref'])
     require(snapshot['rollout_scope']=='node' and snapshot['target_nodes']==[observation['node']]
-        and observation['schema']=='node-screen-observation-v1' and observation['node'] in ('P','S1')
+        and observation['schema']=='node-screen-observation-v1' and observation['node'] in ('P','S1','S2')
         and record['split']==observation['split']=='TRAIN','wrong screen/rollout scope')
     packet=read(record['online']['node_input_ref'])
     node=observation['node'];binding=packet if node=='P' else packet['source_binding']
@@ -45,6 +45,15 @@ def node_screen_packet(draw, snapshot, annotation, origin):
         require(packet['version']==observation['policy_version'],'P policy differs')
         labels=packet['actual_returned_ranked_intent_ids'];k=observation['dynamic_gold_rank']
         require(type(k) is int and 0<k<=len(labels) and labels[k-1]==annotation['gold_intent_id'], 'actual P admission differs')
+    elif node=='S2':
+        parent=read(observation['s1_response_ref'])
+        require(parent['request_id']==observation['s1_request_id'] and
+                packet['source_binding']['source_component']==observation['source_component'] and
+                binding['source_id']==record['source_id'] and binding['split']=='TRAIN' and
+                packet['branch']==observation['slot_type'] and packet['allowed_types']==[packet['branch']] and
+                packet['version']==observation['packet_version'] and digest==observation['source_wire'],
+                'S2 branch, upstream response or wire differs')
+        packet=dict(packet,frozen_s1_request_id=parent['request_id'])
     else:
         require(binding['domain']==record['domain'] and binding['source_id']==record['source_id']
                 and binding['split']=='TRAIN' and binding['source_component']==observation['source_component']

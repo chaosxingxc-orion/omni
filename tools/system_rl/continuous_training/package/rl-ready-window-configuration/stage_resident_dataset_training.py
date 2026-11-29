@@ -20,10 +20,10 @@ def alignment_member(root,name):
     return path
 
 def window_count(cfg,index,report):
-    count=index['recordings'];width=report['recordings']
-    if type(count)!=int or type(width)!=int or width<=0 or count<=0 or count%width:
+    count=index.get('branches',index['recordings']);width=report['recordings']
+    if type(count)!=int or type(width)!=int or width<=0 or count<=0 or (count%width and 'branches' not in index):
         raise ValueError('locked dataset does not fit the qualified window')
-    n=count//width
+    n=(count+width-1)//width
     if 'windows' in cfg and (type(cfg['windows'])!=int or cfg['windows']!=n):
         raise ValueError('configured windows do not cover the complete dataset')
     return n
@@ -33,10 +33,16 @@ def stage(config):
     c=read(config); d=config.parent.resolve();base=d.parent
     old,align,dataset=[Path(c[k]).resolve(strict=True) for k in ('trainer','qualification','dataset')]
     if any(p.parent!=base for p in (old,align,dataset)) or (d/'TRAIN.local.json').exists():raise ValueError('invalid destination')
+    for member in ('slot_stages.py','slot_stage_knowledge.py','INPUT-TEMPLATE.json','CONSUMER-TEMPLATE.json','OFFICIAL-SOURCE.json',*c['release_files']):
+        if Path(member).name!=member or not (d/member).is_file():raise ValueError('missing release member: '+member)
     cfg=read(old/'TRAIN.local.json');cal=read(align/'TRAIN.local.json');index=read(dataset/'INPUTS.json')
     report_path=alignment_member(d,c['alignment_report'])
     report=read(report_path);exp=read(align/'EXPERIMENT.json')
     if report['config_sha256']!=pin(align/'TRAIN.local.json')['sha256']:raise ValueError('wrong qualification')
+    if 'actor_start' in c:
+        start=read(alignment_member(d,c['actor_start']))
+        if any(start[k]!=cfg[k] for k in ('training','devices','image')):raise ValueError('source worker differs from requested actor')
+        cfg.update(initial_actor=start,lineage=start['lineage'],actor_batch=start['actor_batch'])
     windows=window_count(c,index,report)
     mounts=cfg['capture_mounts'];inputs=base/(d.name+'-inputs');capture=base/(d.name+'-capture')
     clone(Path(mounts['resident_input_root']),inputs);clone(Path(mounts['root']),capture)
@@ -47,10 +53,27 @@ def stage(config):
             if x.is_dir():to.mkdir(exist_ok=True)
             elif not to.exists():os.link(x,to)
             elif pin(to)['sha256']!=index['files'][str(rel)]:raise ValueError('existing data conflicts: '+str(rel))
+    if 'start_assets' in c:
+        for role,paths in c['start_assets'].items():
+            root=Path(mounts['logical_roots'][role])
+            for ref in paths:
+                rel=Path(ref['path']).relative_to(root)
+                if '..' in rel.parts:raise ValueError('invalid start asset')
+                source=d/'start-assets'/role/rel
+                if pin(source,ref['path'])!=ref:raise ValueError('unbound start asset')
+                dest=inputs/role/rel;dest.parent.mkdir(parents=True,exist_ok=True)
+                if dest.exists():
+                    if pin(dest,ref['path'])!=ref:raise ValueError('conflicting start asset')
+                else:os.link(source,dest)
     overlay=capture/'overlays'/cfg['generation']['runtime']['sources']['fresh_adapter']
     # Replace only the new directory entry, without mutating the source hardlink.
     overlay.unlink();os.link(d/'fresh_adapter.py',overlay)
     mounts['overlays'][cfg['generation']['runtime']['sources']['fresh_adapter']]=pin(overlay)['sha256']
+    for role,member in c.get('scorer_overlays',{}).items():
+        if role!='capture_source' or member not in c['release_files']:raise ValueError('unsupported scorer binding')
+        key=cfg['generation']['runtime']['sources'][role];file=capture/'overlays'/key
+        if pin(file)['sha256']!=mounts['overlays'][key]:raise ValueError('unbound original scorer')
+        file.unlink();os.link(d/member,file);mounts['overlays'][key]=pin(file)['sha256']
     mounts.update(root=str(capture),resident_input_root=str(inputs))
     clone(old/'tree',d/'tree')
     cfg['files'].pop('finalized_generation')
@@ -62,6 +85,8 @@ def stage(config):
     cfg['source_pins']['retained_hf_fsdp_control.py']=cfg['files']['retained_hf_fsdp_control.py']
     g=cfg['generation'];g.pop('generation_inventory_ref');g.pop('pending_capture_ref')
     template=read(d/'INPUT-TEMPLATE.json'); template['consumer_config_ref']=pin(d/'CONSUMER-TEMPLATE.json','/sealed/CONSUMER-TEMPLATE.json')
+    if 'actor_start' in c:
+        g.update(target_node=template['sampling']['node'],first_window_same_action=True)
     emit(d/'RESIDENT-TEMPLATE.json',template)
     def sealed(n):return pin(d/n,'/sealed/'+n)
     os.link(dataset/'INPUTS.json',d/'DATASET-INPUTS.json')

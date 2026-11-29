@@ -31,8 +31,7 @@ def partition(plan, fields, world, micro=None, accumulation=1):
     require(set(plan.base.routes) == {'default'}, 'first release supports shared default LoRA only')
     # Greedy deterministic length balancing, with exactly one row owner.
     lengths = fields['tensors']['attention_mask'].sum(-1).tolist()
-    require(len(lengths)==plan.base.rows and (micro is None or not any(plan.coefficients.values())),
-            'invalid policy row count or auxiliary accumulation')
+    require(len(lengths)==plan.base.rows, 'invalid policy row count')
     owners,loads=assign_policy_rows(lengths,world,micro,accumulation)
     lanes = {kind: [[] for _ in range(world)] for kind in ('policy', 'nll', 'pair')}
     for row, owner in enumerate(owners):
@@ -43,6 +42,8 @@ def partition(plan, fields, world, micro=None, accumulation=1):
                 continue
             require(plan.counts[event['term']] > 0, 'positive original observed denominator')
             kind = 'pair' if event['kind'] == 'ranking' else 'nll'
+            require(micro is None or (kind=='nll' and event['term'] in ('S1_presence','S2_values') and isinstance(event['text'],str)),
+                    'configured batch requires a supported text NLL event')
             lanes[kind][owner].append(dict(kind=kind, row=row, event=copy.deepcopy(event),
                 weight=coefficient/plan.counts[event['term']], owned=True))
     schedules = [[] for _ in range(world)]
@@ -100,8 +101,26 @@ def transport(fields, schedule, micro=1):
         meta_info=dict(fields['meta_info'], temperature=1., use_dynamic_bsz=False))
 
 
+def report_components(owned_scalars, names):
+    """Copy detached values once per dtype/device, retaining Python summation order."""
+    import torch
+    output={name:0. for name in names}
+    buckets={}
+    for name,values in owned_scalars.items():
+        for index,tensor in enumerate(values):
+            buckets.setdefault((tensor.device,tensor.dtype),[]).append((name,index,tensor))
+    rows={name:[None]*len(values) for name,values in owned_scalars.items()}
+    for group in buckets.values():
+        host=torch.stack([v.reshape(()) for _,_,v in group]).cpu().tolist()
+        for (name,index,_),value in zip(group,host,strict=True):rows[name][index]=value
+    for name,values in rows.items():
+        for value in values:output[name]+=value
+    return output
+
+
 def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha256, world, rank,
-                       before_step=None, forward_api="tuple", after_probe=None, micro_batch=None, accumulation=1, lora_dropout=0.):
+                       before_step=None, forward_api="tuple", after_probe=None, micro_batch=None, accumulation=1,
+                       lora_dropout=0., batch_nll=None):
     """Called by both CPU verification and the configured real worker entry."""
     import inspect
     import torch
@@ -118,8 +137,8 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
     active = [(n,m) for n,m in actor.actor_module.named_modules() if isinstance(m,torch.nn.modules.dropout._DropoutNd) and m.p]
     require(0 <= lora_dropout < 1 and bool(active)==bool(lora_dropout)
             and all('.lora_dropout.' in n and m.p==lora_dropout and m.training for n,m in active)
-            and (not active or not any(plan.coefficients.values())),
-            'only configured policy-only PEFT dropout is supported')
+            and (not active or not plan.coefficients.get('P_ranking')),
+            'only configured PEFT dropout without ranking replay is supported')
     if plan.base.rows == 0:
         return dict(status='no_gradient',optimizer_step=False,advance_successful_step=False)
     micro = 1 if micro_batch is None else micro_batch
@@ -136,9 +155,9 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
     # Detached true objective values, already normalized by ORIGINAL global
     # denominators. One owner per row; pair softplus once on preferred side.
     loss_names=['policy','kl','policy_total',*sorted(plan.counts)]
-    loss_sums={name:0. for name in loss_names}
+    owned_scalars={name:[] for name in loss_names}
     def observe(name,value,event):
-        if event['owned']:loss_sums[name]+=float(value.detach())
+        if event['owned']:owned_scalars[name].append(value.detach())
     def on_device(inputs):
         device = next(actor.actor_module.parameters()).device
         converted = {k:(v.to(device) if isinstance(v,torch.Tensor) else v) for k,v in inputs.items()}
@@ -195,6 +214,16 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
                 observe('policy_total', v, e)
                 values.append(v*int(e['owned']))
             value = torch.stack(values).sum()
+        elif event['kind']=='nll' and batch_nll is not None:
+            require(all(e['kind']=='nll' for e in events), 'mixed auxiliary microbatch')
+            means=batch_nll(inputs,[e['event']['text'] for e in events])
+            require(means.shape==(len(events),), 'wrong number of auxiliary scores')
+            values=[]
+            for e,score in zip(events,means,strict=True):
+                v=-e['weight']*score
+                observe(e['event']['term'],v,e)
+                values.append(v*int(e['owned']))
+            value=torch.stack(values).sum()
         else:
             require(micro==1, 'auxiliary batch implementation unavailable')
             target = event['event'][event['side']] if event['kind'] == 'pair' else event['event']['text']
@@ -231,7 +260,8 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
         rows = [e['row'] for e in events]
         for key, actual in [('old_log_probs', old_log_prob), ('advantages', advantages), ('response_mask', response_mask)]:
             require(torch.equal(actual.cpu(), fields['tensors'][key][rows].cpu()), 'changed original transport: '+key)
-        value = live.sum() * (1 if events[0]['kind']=='policy' else int(events[0]['owned']))
+        value = live.sum() * (1 if events[0]['kind']=='policy' or
+                            (events[0]['kind']=='nll' and batch_nll is not None) else int(events[0]['owned']))
         cursor += micro; live = None
         # Native loop divides by S, FSDP/DDP averages by W. Compensate ONCE.
         return value*(len(schedule)//micro)*world, {'dp8/owned_event':sum(e['owned'] for e in events)}
@@ -271,6 +301,7 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
         # HCCL cannot all-reduce doubles on Ascend. The detached scalar totals
         # are already CPU doubles; sum the tiny per-rank report in stable order.
         import math
+        loss_sums=report_components(owned_scalars,loss_names)
         reports=[None]*world
         dist.all_gather_object(reports,[loss_sums[n] for n in loss_names])
         objective={name:math.fsum(row[i] for row in reports) for i,name in enumerate(loss_names)}

@@ -67,7 +67,14 @@ def close(bundle):
     if (peak>threshold or any(c['global_max_abs']!=peak for c in cards) or
             len(set(all_rows))*group!=len(roster) or sum(c['tokens'] for c in cards)!=token_count):
         raise ValueError('global coverage or tolerance failed')
-    return dict(schema='resident-hf-s1-alignment-v1',passed=True,config_sha256=checksum(bundle/'TRAIN.local.json'),
+    identity={}
+    schema='resident-hf-s1-alignment-v1'
+    if 'node' in exp:
+        if exp['node'] not in ('S1','S2') or any(w['wire']['model']!=exp['model'] for w in wire):
+            raise ValueError('alignment target differs from measured model')
+        schema='resident-hf-node-alignment-v1'
+        identity=dict(node=exp['node'],dataset_sha256=actions['dataset'])
+    return dict(schema=schema,**identity,passed=True,config_sha256=checksum(bundle/'TRAIN.local.json'),
                 model=exp['model'],policy_version=version,devices=ranks,actor_batch=exp['actor_batch'],
                 weights_sha256=mode['weights_sha256'],files=cfg['files'],source_pins=cfg['source_pins'],
                 recordings=len(set(all_rows)),trajectories=len(peaks),actions=token_count,

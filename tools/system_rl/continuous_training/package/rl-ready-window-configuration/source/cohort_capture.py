@@ -701,10 +701,16 @@ def finalize_on_worker(worker,adapted,native_config,root,rank,*,directory=None,
                 f['capture_binding']=dict(online_input_sha256=digest(online),output_sha256=digest(output),fields_sha256=digest(f))
                 identity=packet['fresh_capture_identity'];request_identity={k:identity[k] for k in ('boot_id','run_id','attempt_id')};request_identity['request_id']=packet['request_id']
                 cid=idmap[packet['request_id']];key=node+(':'+str(packet['branch']) if node in ('S1','S2') else '')
-                call=dict(call_id=cid,node=node,input_key=key,parents=[idmap[p] for p in identity['parents']],request_identity=request_identity,
+                external=packet.get('frozen_s1_request_id') if node=='S2' and snapshot['rollout_scope']=='node' else None
+                if external:
+                    require(identity['parents']==[external] and external not in idmap and snapshot['frozen_upstream_release'],
+                            'isolated S2 branch requires exactly its frozen S1 parent')
+                call=dict(call_id=cid,node=node,input_key=key,parents=[] if external else [idmap[p] for p in identity['parents']],request_identity=request_identity,
                     observed_terminal=True,online_gold_injected=False,online_input=online,output=output,behavior_policy_version=version[node],adapter_vector=version,
                     probability_semantics=f['probability_semantics'],token_ids=tokens,token_kinds=['generated_eos' if t==tokenizer.eos_token_id else 'generated_action' for t in tokens],
                     action_mask=[1]*len(tokens),old_logprobs=item['behavior_logprobs'],current_logprobs=cur,reference_logprobs=refp,training_fields=f,raw_output=item['raw_output'])
+                if external:
+                    call['frozen_upstream_parent']=dict(request_id=external,release=snapshot['frozen_upstream_release'])
                 if batched_reference is not None:
                     call['preupdate_logprob_source']='observed_actor_rollout_same_policy'
                 if not tokens:call['zero_action_terminal_observed']=True

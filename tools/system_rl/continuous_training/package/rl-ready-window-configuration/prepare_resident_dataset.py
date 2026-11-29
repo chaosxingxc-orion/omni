@@ -1,4 +1,4 @@
-"""Project only the locked S1 roster and its actual conditioning assets for a read-only mount."""
+"""Project only the locked node roster and its actual conditioning assets for a read-only mount."""
 import argparse
 import base64
 import hashlib
@@ -41,26 +41,39 @@ def archive(config, stream):
         ds=take(cfg['dataset_ref']);sel=take(ds['selected_ref']);screen=take(ds['screen_ref'])
         check(ds['schema']=='frozen-sampled-query-dataset-v1' and not ds['fresh_actions']
               and sel['schema']=='reference-query-selection-v1' and sel['historical_actions_are_behavior'] is False
-              and ds['sampling']['node']=='S1' and ds['sampling']['split']=='TRAIN'
-              and screen['node']=='S1' and len(sel['draws'])==ds['count']==cfg['recordings'],'unexpected dataset')
-        ids=set()
+              and ds['sampling']['node']==cfg.get('node','S1') and ds['sampling']['node'] in ('S1','S2') and ds['sampling']['split']=='TRAIN'
+              and screen['node']==ds['sampling']['node'] and len(sel['draws'])==ds['count']==cfg.get('branches',cfg.get('recordings')),'unexpected dataset')
+        if screen['node']=='S2':
+            check(screen['inputs_ref']==ds['statistics']['inputs_ref'] and screen['frozen_upstream_ref']==ds['phase_frozen_upstream_ref'],'conflicting frozen S1 source')
+            wires=take(screen['inputs_ref']);supply=take(screen['frozen_upstream_ref'])
+            check(wires['supply_ref']==screen['frozen_upstream_ref'] and wires['branches']==supply['counts']['slot_branches']==screen.get('candidate_count',ds['count']),'wrong slot release')
+            if 'measured_sample_ref' in ds:
+                receipt=take(ds['measured_sample_ref'])
+                check(receipt['candidate']==ds['candidate_dataset_ref'] and receipt['sample_refs']==[d['record_ref'] for d in sel['draws']], 'changed measured sample')
+        ids=set();recordings=set()
         for index,row in enumerate(sel['draws']):
             rec=take(row['record_ref']);origin=take(row['recording_origin_ref']);obs=take(rec['screen_observation_ref'])
             packet=take(rec['online']['node_input_ref']);binding=packet['source_binding'];rid=rec['recording_ref_id']
-            check(row['draw_index']==index and rid not in ids and rec['split']==origin['split']==obs['split']==binding['split']=='TRAIN'
+            check(row['draw_index']==index and (rid if screen['node']=='S1' else (rid,packet['branch'])) not in ids and rec['split']==origin['split']==obs['split']==binding['split']=='TRAIN'
                   and not rec['synthetic_fixture'] and origin['recording_ref_id']==obs['reference_id']==binding['reference_id']==rid
                   and rec['source_id']==binding['source_id']==obs['source_id']==origin['source_id']
                   and packet['sample_id']==obs['sample_id']==rec['sample_id'] and obs['packet_ref']==rec['online']['node_input_ref']
-                  and packet['stage']==obs['node']=='S1' and obs['fold']==packet['branch']
+                  and packet['stage']==obs['node']==screen['node'] and
+                  (obs['fold'] if screen['node']=='S1' else obs['slot_type'])==packet['branch']
                   and obs['source_wire']==packet['wire_sha256']
                   and sha(json.dumps(packet['wire'],ensure_ascii=False,allow_nan=False,sort_keys=True,separators=(',',':')).encode())==packet['wire_sha256'],
                   'recording/fold/identity differs at row '+str(index))
-            ids.add(rid);audio=take(origin['audio_ref'],as_json=False)
+            if screen['node']=='S2':
+                check(take(obs['s1_response_ref'])['request_id']==obs['s1_request_id'],'wrong frozen parent')
+            ids.add(rid if screen['node']=='S1' else (rid,packet['branch']));recordings.add(rid);audio=take(origin['audio_ref'],as_json=False)
             parts=[v for m in packet['wire']['messages'] if isinstance(m['content'],list) for v in m['content'] if v['type']=='input_audio']
             check(len(parts)==1 and base64.b64decode(parts[0]['input_audio']['data'],validate=True)==audio and not origin.get('context_audio_refs'),
                   'unexpected or different audio')
-        info=dict(schema='resident-s1-locked-inputs-v1',dataset_ref=cfg['dataset_ref'],selected_ref=ds['selected_ref'],
-                  logical_roots=cfg['logical_roots'],recordings=len(ids),bytes=size,files=seen)
+        info=dict(schema='resident-'+screen['node'].lower()+'-locked-inputs-v1',dataset_ref=cfg['dataset_ref'],selected_ref=ds['selected_ref'],
+                  logical_roots=cfg['logical_roots'],recordings=len(recordings),bytes=size,files=seen)
+        if screen['node']=='S2':
+            check(len(recordings)==ds['statistics']['recordings']==cfg['recordings'],'wrong distinct recording count')
+            info.update(branches=len(ids))
         put('INPUTS.json',json.dumps(info,sort_keys=True).encode())
     return info
 
@@ -68,7 +81,7 @@ def archive(config, stream):
 def verify(directory, expected):
     root=directory.resolve(strict=True)
     inventory=json.loads((root/'INPUTS.json').read_bytes())
-    check(inventory['schema']=='resident-s1-locked-inputs-v1' and inventory['dataset_ref']['sha256']==expected,
+    check(inventory['schema'] in ('resident-s1-locked-inputs-v1','resident-s2-locked-inputs-v1') and inventory['dataset_ref']['sha256']==expected,
           'wrong projected dataset')
     for key,hash_ in inventory['files'].items():
         path=root/key

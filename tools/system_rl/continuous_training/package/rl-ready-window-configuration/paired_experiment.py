@@ -9,6 +9,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 READERS = {'policy_identity.py', 'publication.py', 'initial_policy.py', 'rank_profile.py'}
+LORA_PROFILES = 'LORA-PROFILES.json'
 
 
 def digest(value):
@@ -22,6 +23,19 @@ def file_hash(path):
 def need(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def expand_lora(config):
+    """Resolve a named recipe to the same fields used by sealed legacy runs."""
+    lora=config.get('lora')
+    if not isinstance(lora,str) or lora.startswith('${'):
+        return config
+    catalog=json.loads((HERE/LORA_PROFILES).read_bytes())
+    need(catalog['schema']=='omni-lora-profiles-v1' and lora in catalog['profiles'],
+         'unknown LoRA profile: '+lora)
+    recipe=catalog['profiles'][lora]
+    need(set(recipe)=={'lora_rank','lora_alpha','lora_dropout'},'invalid named LoRA profile: '+lora)
+    return dict(config,lora=recipe)
 
 
 def same_action_atol(exp):
@@ -56,7 +70,7 @@ def validate(exp):
     need(lanes and len(physical) == len(set(physical)), 'overlapping service devices')
     batch = exp['actor_batch']
     need(set(batch) == {'microbatch_per_card', 'gradient_accumulation_steps', 'arithmetic'}
-         and batch['arithmetic'] == 'single_clip_compact_qo_v1', 'unsupported actor batch')
+         and batch['arithmetic'] in ('single_clip_compact_qo_v1','single_clip_grouped_base_qo_v1'), 'unsupported actor batch')
     micro, accum = batch['microbatch_per_card'], batch['gradient_accumulation_steps']
     g, concurrency = exp['episodes_per_recording'], exp['episode_concurrency']
     widths = exp['graph_widths']
@@ -66,15 +80,31 @@ def validate(exp):
     need(isinstance(widths, list) and widths and all(type(n) is int and 1 <= n <= 128 for n in widths)
          and widths == sorted(set(widths)) and widths[0] == 1, 'unsupported decode graph widths')
     total = len(devices) * micro * accum
-    need(total % g == 0 and concurrency <= total and concurrency <= widths[-1], 'actor groups or inference capacity differ')
+    need(total % g == 0 and concurrency <= total, 'actor groups or inference capacity differ')
+    limits = exp.get('lane_episode_concurrency')
+    if limits is None:
+        need(concurrency <= widths[-1], 'inference capacity differs')
+    else:
+        need(isinstance(limits, dict) and set(limits) == set(lanes)
+             and all(type(n) is int and 0 < n <= widths[-1] for n in limits.values())
+             and sum(limits.values()) == concurrency, 'rollout lane limits differ from graph or total concurrency')
     need(exp.get('row_encoding','original') in ('original','compact_json_v1'), 'unsupported training row encoding')
     need(exp.get('group_preparation','replicated') in ('replicated','shard_by_draw_v1'), 'unsupported group preparation')
+    if 'actor_vocab_projection' in exp:
+        need(exp['actor_vocab_projection'] in ('full','predictor_suffix_v1') and not exp.get('first_wave_forward'),
+             'unsupported vocabulary projection schedule')
+    if 'update_timing' in exp:
+        need(exp['update_timing']=='stream_events_v1' and not exp.get('first_wave_forward'),'unsupported optimizer timing')
     if 'first_wave_forward' in exp:
         need(exp['first_wave_forward']=='overlap_publish_v1' and exp.get('group_preparation')=='shard_by_draw_v1',
              'overlapped first wave requires sharded recording groups')
     need(exp.get('transfer_policy','legacy') in ('legacy','batch_receipt_v1'), 'unknown transfer policy')
     if 'prepared_cache_bytes' in exp:
         need(type(exp['prepared_cache_bytes']) is int and exp['prepared_cache_bytes']>=0,'invalid processor cache budget')
+    if 'reference_batch' in exp:
+        limits=exp['reference_batch']
+        need(isinstance(limits,dict) and set(limits)=={'rows_per_rank','padded_tokens_per_rank'}
+             and all(type(n) is int and n>0 for n in limits.values()), 'invalid reference batch limits')
     if 'capacity_interval_bytes' in exp:
         need(type(exp['capacity_interval_bytes']) is int and exp['capacity_interval_bytes'] > 0,
              'invalid checkpoint capacity interval')
@@ -118,8 +148,10 @@ def check_actor(exp, start, policy):
          and all(training[k] == v for k, v in exp['lora'].items()), 'actor differs from experiment')
     need(policy['experiment_sha256'] == digest(exp) and policy['dev_cadence'] == exp['dev_cadence']
          and policy['rollout_dispatch']['episode_concurrency'] == exp['episode_concurrency']
+         and policy['rollout_dispatch'].get('lane_episode_concurrency') == exp.get('lane_episode_concurrency')
+         and ('reference_batch' not in exp or policy['reference_batch'] == exp['reference_batch'])
          and all(policy.get(key) == exp.get(key) for key in
-                 ('row_encoding', 'group_preparation', 'first_wave_forward', 'activation_concurrency', 'capacity_interval_bytes','prepared_cache_bytes', 'transfer_policy'))
+                 ('row_encoding', 'group_preparation', 'first_wave_forward', 'activation_concurrency', 'capacity_interval_bytes','prepared_cache_bytes', 'transfer_policy','actor_vocab_projection','update_timing'))
          and policy['acceptance']['episodes_per_recording'] == exp['episodes_per_recording']
          and policy['acceptance']['recordings_per_step'] == validate(exp), 'controller differs from experiment')
 
@@ -174,7 +206,7 @@ def compile_experiment(template, profile, output):
     from source.config_profile import compile_profile
     receipt = compile_profile(template, profile, output / 'resolution')
     resolution = json.loads(Path(receipt['path']).read_bytes())
-    exp = json.loads(Path(resolution['resolved_ref']['path']).read_bytes())
+    exp = expand_lora(json.loads(Path(resolution['resolved_ref']['path']).read_bytes()))
     base_name = exp.pop('policy_base')
     need(base_name == Path(base_name).name, 'expected a packaged policy')
     parent = HERE / base_name
@@ -189,17 +221,24 @@ def compile_experiment(template, profile, output):
     snapshot = save(output / 'EXPERIMENT.json', exp)
     rank = save(output / 'rank-profile.json', rank_profile(exp))
     policy.update(version=exp['version'], experiment_sha256=digest(exp), dev_cadence=exp['dev_cadence'])
-    for name in ('row_encoding', 'group_preparation', 'first_wave_forward', 'activation_concurrency', 'capacity_interval_bytes','prepared_cache_bytes', 'transfer_policy'):
+    if 'reference_batch' in exp:
+        policy['reference_batch']=exp['reference_batch']
+    for name in ('row_encoding', 'group_preparation', 'first_wave_forward', 'activation_concurrency', 'capacity_interval_bytes','prepared_cache_bytes', 'transfer_policy','actor_vocab_projection','update_timing'):
         if name in exp:
             policy[name] = exp[name]
     policy['rollout_dispatch']['episode_concurrency'] = exp['episode_concurrency']
+    if 'lane_episode_concurrency' in exp:
+        policy['rollout_dispatch']['lane_episode_concurrency'] = exp['lane_episode_concurrency']
+    else:
+        policy['rollout_dispatch'].pop('lane_episode_concurrency', None)
     policy['acceptance'].update(recordings_per_step=recordings, episodes_per_recording=exp['episodes_per_recording'])
     target_reader='rl-ready-window-configuration/training_target.py'
     policy['source_roles']['controller'].append(target_reader)
     policy['runtime_members']['parents/jev-system-rl/'+target_reader]=target_reader
     # Register the actual readers/overlays: editing only the source checkout does
     # not replace the inherited modules installed in the training package.
-    for name in ('next_input','node_screen_selection','panel_receipts','sampled_training','recording_inputs','fresh_material','cohort_capture'):
+    for name in ('formal_resume','run_package','next_input','node_screen_selection','balanced_panel_subset',
+                 'panel_receipts','sampled_training','recording_inputs','fresh_material','cohort_capture'):
         member='rl-ready-window-configuration/source/'+name+'.py'
         dest=('parents/fresh-cohort-successor/'+({'fresh_material':'material'}.get(name,name))+'.py'
               if name in ('fresh_material','cohort_capture') else 'parents/jev-system-rl/implementation/'+name+'.py')
@@ -249,8 +288,11 @@ def compile_experiment(template, profile, output):
     policy['source_roles']['shared'].append(scoring)
     policy['runtime_members']['parents/jev-system-rl/' + scoring] = scoring
     for name in ('paired_experiment.py', 'configure_branch_training.py', 'deploy_resident_graph_lanes.py',
-                 'P-EXPERIMENT.template.json', 'EXPERIMENT-DEPLOYMENT.example.json', base_name,
-                 'release_source.py','lock_training_candidate.py','build_continuous_release.py',
+                 'P-EXPERIMENT.template.json', 'EXPERIMENT-DEPLOYMENT.example.json', LORA_PROFILES, base_name,
+                 'release_source.py','lock_training_candidate.py','build_continuous_release.py','experiment_inputs.py',
+                 'prepare_node_dispatch_inputs.py','prepare_recording_macros.py','prepare_transition_config.py',
+                 'transition_controller.py','transition_static_inputs.py','DISPATCH-COMPATIBILITY.json',
+                 'run_dedicated_controller.py','recover_consumer_binding.py',
                  'BRANCH-TRAINING.template.json', 'BRANCH-TRAINING-DEPLOYMENT.example.json'):
         member = 'rl-ready-window-configuration/' + name
         if member not in policy['source_roles']['controller']:policy['source_roles']['controller'].append(member)
