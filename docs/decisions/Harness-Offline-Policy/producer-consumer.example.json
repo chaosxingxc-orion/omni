@@ -54,13 +54,17 @@
     "receipt_channel": "actor_applied"
   },
   "flow_control": {
+    "reserve_next_ordinal_credit": true,
     "archive_backlog_bytes": "from_capacity_and_retention",
     "pending_packages_high_water": 4,
     "pending_packages_low_water": 2,
     "protect_uncommitted_sources": true
   },
   "cutover": {
-    "trigger": "committed_generation_boundary",
+    "trigger": "committed_generation_boundary_with_accepted_candidate",
+    "candidate_decision_ref": "objective_ref.gain",
+    "require_fitted_kl_and_all_guards": true,
+    "on_reject_or_insufficient_evidence": "keep_active_anchor_pause_lineage",
     "require_boundary_checkpoint_archived": true,
     "adapter_source": "boundary_checkpoint",
     "expected_parent": "last_applied_policy",
@@ -71,7 +75,8 @@
     "producer_semantic_validation": "single_pass_while_writing",
     "content_digest": "same_pass_as_producer_validation",
     "archive_integrity": "stream_digest_during_copy_then_durable_receipt",
-    "destination_full_rescan_after_copy": false,
+    "destination_integrity": "use_validated_storage_proof_else_verify_new_replica_once",
+    "destination_full_rescan_on_trusted_receipt_hit": false,
     "consumer_admission": "receipt_lookup_and_identity_match",
     "reuse_admission_by": [
       "content_digest",
