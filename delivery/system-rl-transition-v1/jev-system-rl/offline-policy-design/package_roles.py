@@ -120,9 +120,18 @@ def main(config,role,*,site=None):
         from multimodal_jev.local_config import load_config
         c,provenance=load_config(config,site)
     if c['schema']=='finite-experiment-v1':
+        experiment=c
+        if role=='producer':
+            from compile_fresh_generation import register
+            register(c,provenance,wait_for_prepare=True)
         from stage_finite_actor import sha
-        plan=c['producer_plan'];c=dict(c['roles']);root=Path(c['registration_root'])
+        plan=c['producer_plan'];c=dict(c['roles']);root=Path(plan['output_root'] if role=='producer' else c['registration_root'])
         check(root.is_absolute() and root==root.resolve(),'invalid local mirror of original registration')
+        if role!='producer' and 'closed_pull' in c['archive']:
+            dest=Path(c['archive']['archive_root'])
+            archive_headroom(dest if dest.is_dir() else dest.parent,c['archive']['archive_workload_bytes'])
+            from finite_closed_pull import ensure_registration
+            ensure_registration(experiment,provenance,root)
         def member(name):
             path=root/name
             check(path==path.resolve() and path.is_file(),'missing or redirected original registration')
@@ -148,6 +157,11 @@ def main(config,role,*,site=None):
             r={k:Path(v) for k,v in cfg['capture_roots'].items()}
             check(all(p==p.resolve() and p.is_dir() for p in r.values()),'unbound native capture root')
             check(set(r)=={x['source'] for x in bindings.values()},'unused capture root')
+            for name, path in r.items():
+                source=g['capture_sources'][name]
+                check(source['boot_id']==boot==read(path/'RUN-BOOT.json')['boot_id'] and
+                      source['run_id']==read(path/'SELECTED.json')['version'],
+                      'package owner and native capture must share the registered boot and run')
             # Bind the dataset-side fence to this physical source, not to an event from a queue.
             meta=dict(generation=flow.key,source_boot=boot,fence=g['fence'],publisher=g['publisher'])
             put(hot/flow.key/'PRODUCER.json',meta)

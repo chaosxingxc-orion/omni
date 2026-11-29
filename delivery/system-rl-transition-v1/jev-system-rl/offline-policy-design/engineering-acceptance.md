@@ -25,4 +25,8 @@
 
 首代静态输入已实际搬入生产机本地盘。固定 CPU 镜像在只读挂载下按原摘要核对了 8 个窗口、256 条不同 TRAIN 录音对应的 1,291 个源文件（54,216,626 B）。范围为 P 输入投影，不含历史动作回放；现场 endpoint 和采样运行尚未创建。
 
+原采样控制器新增生产机执行入口。准备回执、sampled 窗口和登记必须同时匹配实际 producer boot、run、Clock 和 endpoint；登记提交前不能进入推理 lane。控制器先准备所有来源，防止第一路等整代登记、后续来源却永远未启动的等待。生产机直接读本机服务口，仍用原 guard 和原请求账本；独立客户端通过 SSH 拉取登记和已封存对象。固定镜像 CPU 验证了同 boot 放行、旧 boot/错 run/改 Clock 拒绝、多来源先准备后派发、重启复用原请求、归档不足禁止派发。真实跨主机登记测试也验证了未登记不可见、登记完整转移和错 boot 拒绝。未执行真实业务 rollout；正式新作业仍为 0/3 次更新。
+
+生产机本机 guard 另做实机隔离测试：运行原部署及 guard 代理，确认同 boot 及原 inode 在执行期间不可被第二个进程占用；收到明确终态后释放。该测试使用独立试验锁，未触碰正式服务或调模型。
+
 复核命令：训练主机执行 `python3 -B verify_finite_diagnostic.py --config <原 TRAIN.local.json>`；输出包含张量对比、分母、时间和 checkpoint 摘要。CPU 入口 `check_finite_archive.py` 和 `check_finite_boundary.py` 复验发布/拒绝路径。[配置与运行入口](finite-run.md)。

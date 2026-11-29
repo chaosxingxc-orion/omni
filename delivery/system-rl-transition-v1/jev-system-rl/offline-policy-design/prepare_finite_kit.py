@@ -22,11 +22,18 @@ def prepare(experiment, site):
     producer=None
     if cfg['schema']=='finite-experiment-v1':
         producer=cfg['producer_plan'];cfg=dict(cfg['consumer'])
-        check(cfg['source']==producer['output_root'],'consumer refers to a different registered plan')
+        check(cfg['source']==experiment_snapshot['roles']['registration_root'],
+              'consumer and archive must use the same registration binding')
         path=Path(cfg['source'])/'GENERATION.json'
         registration=path.with_name('REGISTERED.json')
+        if 'closed_pull' in experiment_snapshot['roles']['archive']:
+            from finite_closed_pull import ensure_registration
+            ensure_registration(experiment_snapshot,provenance,path.parent)
+        expected=dict(plan=identity(producer),generation=identity(read(path)),provenance=provenance)
+        record=read(registration)
         check(path==path.resolve() and registration==registration.resolve() and
-              read(registration)==dict(plan=identity(producer),generation=identity(read(path)),provenance=provenance),
+              all(record.get(key)==value for key,value in expected.items()) and
+              set(record['capture_admissions'])==set(producer['capture_sessions']),
               'registered plan differs from the original reserved draws')
         cfg['producer_generation_sha256']=sha(path)
     historical = cfg['schema']=='finite-historical-kit-v1'

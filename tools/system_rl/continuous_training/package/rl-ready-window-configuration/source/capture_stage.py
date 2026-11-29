@@ -1,4 +1,4 @@
-"""Original fresh generation on175; same-action/reference finalization stays181."""
+"""Run the original fresh generation on the configured producer."""
 from pathlib import Path
 import copy
 import sys
@@ -6,6 +6,62 @@ import types
 from contextlib import contextmanager
 from dependencies import ROOT,require,load
 from run_package import read,pin,write
+
+
+def current_boot():
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def finite_placement(spec):
+    if spec is None:
+        return
+    require(set(spec)=={'producer_boot','registration_root','source','run','stream','wait_seconds','poll_seconds'}
+            and all(isinstance(spec[k],str) and spec[k] for k in ('producer_boot','registration_root','source','run','stream'))
+            and all(type(spec[k]) in (int,float) for k in ('wait_seconds','poll_seconds'))
+            and 0<spec['poll_seconds']<=spec['wait_seconds']<float('inf'),
+            'invalid finite capture placement')
+    registration=Path(spec['registration_root'])
+    require(registration.is_absolute() and registration==registration.resolve() and
+            spec['producer_boot']==current_boot(),'finite capture is on the wrong producer boot or registration path')
+
+
+def finite_admission(spec,root):
+    """Read only the immutable reservation, not raw calls or training payloads."""
+    import hashlib
+    import json
+    finite_placement(spec)
+    out=Path(spec['registration_root'])
+    members=[out/'GENERATION.json',out/'REGISTERED.json',
+             *(root/name for name in ('INPUT.json','SELECTED.json','RESERVED-CLOCK.json','RUN-BOOT.json'))]
+    require(all(p.is_file() and p==p.resolve() for p in members),'missing or redirected finite capture member')
+    generation=read(pin(out/'GENERATION.json'))
+    registration=read(pin(out/'REGISTERED.json'))
+    digest=hashlib.sha256(json.dumps(generation,sort_keys=True,separators=(',',':'),ensure_ascii=False,
+                                     allow_nan=False).encode()).hexdigest()
+    local={name:pin(root/name) for name in ('INPUT.json','SELECTED.json','RESERVED-CLOCK.json','RUN-BOOT.json')}
+    source=generation['capture_sources'][spec['source']]
+    require(registration['generation']==digest and generation['purpose']=='fresh_generation' and
+            generation['run']==spec['run'] and generation['stream']==spec['stream'] and
+            registration['capture_admissions'][spec['source']]==local and
+            source['boot_id']==read(local['RUN-BOOT.json'])['boot_id']==spec['producer_boot'] and
+            source['run_id']==read(local['SELECTED.json'])['version'] and
+            source['endpoint_witness']==read(local['INPUT.json'])['capture']['endpoint_policy_ref']['sha256'],
+            'finite registration differs from the current local reservation')
+
+
+def prepare_bounded(config_ref,root):
+    """Commit the original prepare receipt before a lane can be admitted."""
+    prepared=root.parent/'PREPARED.json'
+    if not prepared.exists():
+        result=bounded(config_ref,root,'prepare')
+        require(result['can_dispatch'] is True,'capture preparation incomplete')
+        return write(prepared,dict(source=config_ref,input=pin(root/'INPUT.json'),selected=pin(root/'SELECTED.json'),
+                                    **{k:result[k] for k in ('annotation_batch_ref',) if k in result}))
+    ref=pin(prepared)
+    prior=read(ref)
+    require(prior['source']==config_ref and prior['input']==pin(root/'INPUT.json') and
+            prior['selected']==pin(root/'SELECTED.json'),'existing prepare receipt differs')
+    return ref
 
 
 @contextmanager
@@ -132,6 +188,7 @@ def bounded(config_ref, root, operation, draw_index=None, lane=None):
     root=Path(root)
     require(root.is_dir(),'preconfigured local hot root required')
     config=read(config_ref)
+    finite_placement(config.get('finite_capture'))
     formal=config['prepare_mode']=='full_train_screen'
     require((config['prepare_mode']=='bounded_train_probe' or
              (formal and config.get('sampled_window_ref')))
@@ -186,10 +243,12 @@ def bounded(config_ref, root, operation, draw_index=None, lane=None):
                                 source_ref=config['capture']['official_source_config_ref'], rows=rows))
                         else:
                             for draw in plan['draws']:annotation(draw,official)
-                write(root/'RUN-BOOT.json',dict(boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip()))
+                write(root/'RUN-BOOT.json',dict(boot_id=current_boot()))
                 return result
             config=read(root/'INPUT.json')
             plan=read(root/'SELECTED.json')
+            if config.get('finite_capture') is not None:
+                finite_admission(config['finite_capture'],root)
             if operation=='lane':
                 # Keep the original numeric lane guard inode for both modes.
                 with (root/f'lane-{lanes.index(lane)}.guard').open('a') as lane_lock:
@@ -224,4 +283,8 @@ if __name__=='__main__':
     route.add_argument('--draw-index',type=int)
     route.add_argument('--lane')
     args=cli.parse_args()
-    print(json.dumps(bounded(pin(args.config),args.output,args.operation,args.draw_index,args.lane)))
+    if args.operation=='prepare' and read(pin(args.config)).get('finite_capture') is not None:
+        require(args.draw_index is None and args.lane is None,'lane is only valid for collection')
+        print(json.dumps(prepare_bounded(pin(args.config),args.output)))
+    else:
+        print(json.dumps(bounded(pin(args.config),args.output,args.operation,args.draw_index,args.lane)))

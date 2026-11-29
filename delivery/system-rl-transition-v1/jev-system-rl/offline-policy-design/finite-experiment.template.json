@@ -1,5 +1,15 @@
 {
   "schema": "finite-experiment-v1",
+  "capture_requests": "${FINITE_CAPTURE_REQUESTS}",
+  "capture_placement": {
+    "producer_boot": "${PRODUCER_BOOT_ID}",
+    "registration_root": "${PRODUCER_PLAN_DIRECTORY}",
+    "source": "${CAPTURE_SOURCE_ID}",
+    "run": "${RUN_ID}",
+    "stream": "${STREAM_ID}",
+    "wait_seconds": "${CAPTURE_REGISTRATION_WAIT_SECONDS}",
+    "poll_seconds": "${CAPTURE_REGISTRATION_POLL_SECONDS}"
+  },
   "producer_plan": {
     "schema": "finite-capture-plan-v1",
     "capture_sessions": "${RESERVED_CAPTURE_SESSIONS}",
@@ -22,7 +32,7 @@
   },
   "consumer": {
     "schema": "finite-producer-kit-v1",
-    "source": "${PRODUCER_PLAN_DIRECTORY}",
+    "source": "${ROLE_PLAN_READ_ROOT}",
     "destination": "${LOCAL_KIT_DIRECTORY}",
     "deployment": "${TRAINER_BINDINGS}",
     "kit_reserve_bytes": 16777216,

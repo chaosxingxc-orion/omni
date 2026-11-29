@@ -111,6 +111,25 @@ def rollout_output_root(config,sequence,stage):
     return str(parent/run_id/'stage-work'/f'{sequence:04d}-{stage}')
 
 
+def stage_request(config,sequence,stage,input_ref,policy_ref,witness_ref,extra=None):
+    from rollout_owner import install
+    owner=read(read(config['resource_owner_config_ref'])['config_ref']);install(owner)
+    before=original_controller().usage(config)
+    budget=stage_budget(config,stage,extra)
+    require(time.time()<config['deadline_epoch'] and before['unknown']==0,'budget expired or unresolved request')
+    require(before['cost_units']+budget['tokens_upper']<=config['budget']['total_tokens'],'cumulative request budget')
+    value=dict(schema='policy-iteration-request-v1',config_ref=pin(config['_path']),sequence=sequence,stage=stage,
+        fixture=False,input_ref=input_ref,policy_ref=policy_ref,endpoint_witness_ref=witness_ref,
+        dataset_ref=config['datasets'][{'dev':'DEV','test':'TEST'}.get(stage,'TRAIN')],
+        system_policy_ref=config['system_policy_ref'],authorization_ref=config['authorization_ref'],
+        resource_owner_config_ref=config['resource_owner_config_ref'],registry=config['registry'],budget=budget,
+        usage_before=before,output_root=rollout_output_root(config,sequence,stage),extra=extra or {},
+        constraints=dict(model='qwen3-omni-30b-a3b-instruct',thinking=False,unknown='reconcile_never_resend',progress_check_seconds=900))
+    if stage=='screen' and config.get('prepared_screen_request_ref'):
+        value['prepared_screen_request_ref']=pin(config['prepared_screen_request_ref'])
+    return value
+
+
 def request(config,root,sequence,stage,input_ref,policy_ref,witness_ref=None,extra=None):
     """Same original mailbox request/owner_bridge contract, configured once."""
     directory=Path(root)/'mailbox'/f'{sequence:04d}-{stage}'
@@ -121,21 +140,7 @@ def request(config,root,sequence,stage,input_ref,policy_ref,witness_ref=None,ext
         from transport import restore_locations
         restore_locations(directory/'transport/returned')
     if not marker.exists():
-        from rollout_owner import install
-        owner=read(read(config['resource_owner_config_ref'])['config_ref']);install(owner)
-        before=original_controller().usage(config)
-        budget=stage_budget(config,stage,extra)
-        require(time.time()<config['deadline_epoch'] and before['unknown']==0,'budget expired or unresolved request')
-        require(before['cost_units']+budget['tokens_upper']<=config['budget']['total_tokens'],'cumulative request budget')
-        value=dict(schema='policy-iteration-request-v1',config_ref=pin(config['_path']),sequence=sequence,stage=stage,
-            fixture=False,input_ref=input_ref,policy_ref=policy_ref,endpoint_witness_ref=witness_ref,
-            dataset_ref=config['datasets'][{'dev':'DEV','test':'TEST'}.get(stage,'TRAIN')],
-            system_policy_ref=config['system_policy_ref'],authorization_ref=config['authorization_ref'],
-            resource_owner_config_ref=config['resource_owner_config_ref'],registry=config['registry'],budget=budget,
-            usage_before=before,output_root=rollout_output_root(config,sequence,stage),extra=extra or {},
-            constraints=dict(model='qwen3-omni-30b-a3b-instruct',thinking=False,unknown='reconcile_never_resend',progress_check_seconds=900))
-        if stage=='screen' and config.get('prepared_screen_request_ref'):
-            value['prepared_screen_request_ref']=pin(config['prepared_screen_request_ref'])
+        value=stage_request(config,sequence,stage,input_ref,policy_ref,witness_ref,extra)
         write(marker,value)
     value=read(marker)
     require(value['policy_ref']==policy_ref and value['input_ref']==input_ref and value['endpoint_witness_ref']==witness_ref,'resume stage inputs drift')
@@ -264,10 +269,12 @@ def inherited_screen(config, state, witness):
     request_ref = pin(answer['request_ref'])
     request = read(request_ref)
     origin = read(request['config_ref'])
-    if 'prepared_screen_request_ref' in request:
-        require(config.get('prepared_screen_request_ref')==request['prepared_screen_request_ref']
-                and origin.get('prepared_screen_request_ref')==request['prepared_screen_request_ref'],
-                'different configured prepared dataset')
+    branch_ref=state.get('branch_initial_ref')
+    branch=read(branch_ref) if branch_ref else {}
+    independent_s1=branch.get('schema')=='base-node-policy-branch-v1' and branch.get('node')=='S1'
+    if independent_s1 or any('prepared_screen_request_ref' in d for d in (config, request, origin)):
+        from node_screen_selection import require_prepared_screen_binding
+        require_prepared_screen_binding(config.get('prepared_screen_request_ref'),request,origin)
     require(answer['status'] == 'complete' and answer['fixture'] is False
             and request['stage'] == 'screen' and request['fixture'] is False
             and request['policy_ref'] == state['policy_ref']

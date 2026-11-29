@@ -1,6 +1,7 @@
 """Register the original controller's reserved TRAIN draws, before any generated output exists."""
 import argparse
 from pathlib import Path
+import time
 from curriculum import generation_slots
 from finite_groups import identity, pack_groups
 from native_package_stream import bind_capture_generation, NativeProducer
@@ -11,13 +12,34 @@ from stream_cursor import StreamCursor
 from stage_finite_actor import sha
 
 
+def release_ref(path):
+    check(path.is_absolute() and path==path.resolve() and path.is_file(),'missing or redirected original reservation member')
+    return dict(path=str(path),sha256=sha(path),bytes=path.stat().st_size)
+
+
+def resolved_sessions(sessions, *, read=pinned, pin=release_ref):
+    """Resolve run IDs and endpoint pins at prepare time, with no restaging of configs."""
+    out={}
+    for name,session in sessions.items():
+        if 'prepared_ref' in session:
+            out[name]=session
+            continue
+        check(set(session).issubset({'capture_root','boot_id','lanes','parent_folds_ref'}),
+              'unexpected finite capture source fields')
+        root=Path(session['capture_root'])
+        prepared=pin(root.parent/'PREPARED.json')
+        receipt=read(prepared)
+        check(receipt['input']==pin(root/'INPUT.json') and receipt['selected']==pin(root/'SELECTED.json'),
+              'prepare receipt does not address the configured root')
+        config=read(receipt['input'])
+        out[name]=dict(session,prepared_ref=prepared,run_id=read(receipt['selected'])['version'],
+                      endpoint_ref=config['capture']['endpoint_policy_ref'])
+    return out
+
+
 def reserved_inputs(sessions, policy_ref, *, read=pinned, pin=None, preview=False):
     """Derive native addresses from original prepare receipts, before any requests."""
-    def immutable(path):
-        check(path.is_file() and path==path.resolve(),'missing or redirected original reservation member')
-        return dict(path=str(path),sha256=sha(path),bytes=path.stat().st_size)
-
-    pin=pin or immutable
+    pin=pin or release_ref
     bindings={};roster={};states=set()
     for name,session in sessions.items():
         pre=read(session['prepared_ref']);selected=read(pre['selected']);cfg=read(pre['input'])
@@ -83,6 +105,23 @@ def check_capacity_slots(slots, bindings, geometry):
         pack_groups([[1]*bindings[s['group']]['replicates'] for s in slot],geometry)
 
 
+def capture_admissions(c, prepared, *, read=pinned, pin=None, boot=None):
+    """Bind the original prepared inputs to this generation and physical producer."""
+    pin=pin or release_ref
+    boot=boot or Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    out={}
+    for name,session in c['capture_sessions'].items():
+        root=Path(session['capture_root'])
+        refs={key:pin(root/key) for key in ('INPUT.json','SELECTED.json','RESERVED-CLOCK.json','RUN-BOOT.json')}
+        spec=read(refs['INPUT.json']).get('finite_capture')
+        check(spec is not None and (spec['source'],spec['run'],spec['stream'],spec['registration_root'])==
+              (name,c['run'],c['stream'],str(prepared)) and
+              spec['producer_boot']==session['boot_id']==read(refs['RUN-BOOT.json'])['boot_id']==boot,
+              'register finite capture on the configured producer boot, run and stream')
+        out[name]=refs
+    return out
+
+
 def plan(c,read=pinned,*,reserved=None):
     check(c['schema']=='finite-capture-plan-v1','unknown producer plan')
     if reserved is None:
@@ -137,32 +176,56 @@ def plan(c,read=pinned,*,reserved=None):
     return g
 
 
-if __name__=='__main__':
-    from multimodal_jev.local_config import load_config
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--experiment',type=Path,required=True)
-    p.add_argument('--site',type=Path,required=True)
-    a=p.parse_args(); c,provenance=load_config(a.experiment,a.site)
-    if c['schema']=='finite-experiment-v1':c=c['producer_plan']
+def register(experiment,provenance,*,wait_for_prepare=False):
+    placement=experiment.get('capture_placement')
+    c=experiment['producer_plan'] if experiment['schema']=='finite-experiment-v1' else experiment
     out=Path(c['output_root'])
     require_local(out,c['budget_bytes'])
     generation=out/'GENERATION.json'
     registered=out/'REGISTERED.json'
     derived='bindings_ref' not in c and 'roster_ref' not in c
+    original_plan=identity(c)
+    if derived:
+        sessions=c['capture_sessions']
+        if placement is not None:
+            check(all(s['boot_id']==placement['producer_boot'] for s in sessions.values()) and
+                  placement['producer_boot']==Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                  'finite registration started off the configured producer boot')
+        if wait_for_prepare and placement is not None:
+            deadline=time.monotonic()+placement['wait_seconds']
+            while any(not (Path(s['capture_root']).parent/'PREPARED.json').is_file()
+                      for s in sessions.values() if 'prepared_ref' not in s):
+                remaining=deadline-time.monotonic()
+                check(remaining>0,'original reservations did not finish preparing')
+                time.sleep(min(remaining,placement['poll_seconds']))
+        c=dict(c,capture_sessions=resolved_sessions(sessions))
     if registered.is_file():
         check(registered==registered.resolve() and generation==generation.resolve(),'redirected original registration')
         g=read_file(generation)
-        check(read_file(registered)==dict(plan=identity(c),generation=identity(g),provenance=provenance) and
+        receipt=dict(plan=original_plan,generation=identity(g),provenance=provenance)
+        if derived:receipt['capture_admissions']=capture_admissions(c,out)
+        check(read_file(registered)==receipt and
               (not derived or identity(read_file(out/'SOURCE-BINDINGS.json'))==g['source_digest']),
               'cannot replace original registered generation')
-        print(identity(g))
-        raise SystemExit(0)
+        return identity(g)
     reserved=reserved_inputs(c['capture_sessions'],c['policy_ref']) if derived else None
+    admissions=capture_admissions(c,out) if derived else None
     g=plan(c,reserved=reserved)
     if derived:
         put(out/'SOURCE-ROSTER.json',reserved[0])
         put(out/'SOURCE-BINDINGS.json',reserved[1])
     put(out/'PLAN-PROVENANCE.json',provenance)
     put(out/'GENERATION.json',g)
-    put(out/'REGISTERED.json',dict(plan=identity(c),generation=identity(g),provenance=provenance))
-    print(identity(g))
+    receipt=dict(plan=original_plan,generation=identity(g),provenance=provenance)
+    if derived:receipt['capture_admissions']=admissions
+    put(out/'REGISTERED.json',receipt)
+    return identity(g)
+
+
+if __name__=='__main__':
+    from multimodal_jev.local_config import load_config
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--experiment',type=Path,required=True)
+    p.add_argument('--site',type=Path,required=True)
+    a=p.parse_args(); c,provenance=load_config(a.experiment,a.site)
+    print(register(c,provenance))

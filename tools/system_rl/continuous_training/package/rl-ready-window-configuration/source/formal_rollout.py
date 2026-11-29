@@ -98,13 +98,25 @@ def settings(config):
     from program_placement import resident_provider
     provider = resident_provider(config)
     require(spec['schema'] == 'omni-formal-resident-rollout-v1'
-            and provider and lane_providers(config, spec, provider)
+            and provider
             and 0 < spec['safety_seconds'] <= 5
             and type(spec['episode_concurrency']) is int and spec['episode_concurrency'] > 0
             and type(spec['drain_timeout_seconds']) is int and spec['drain_timeout_seconds'] > 0,
             'formal rollout requires its configured resident TP4 lane and lease limits')
     require(spec['ssh']['target'] == provider['host'], 'formal rollout SSH route differs from provider')
+    providers=lane_providers(config, spec, provider)
+    require(providers, 'formal rollout requires an authenticated lane')
+    lane_limits(spec, providers)
     return spec, provider
+
+
+def lane_limits(spec, providers):
+    limits = spec.get('lane_episode_concurrency')
+    if limits is None:
+        return dict.fromkeys(providers, spec['episode_concurrency'])
+    require(set(limits) == set(providers) and all(type(n) is int and n > 0 for n in limits.values())
+            and sum(limits.values()) == spec['episode_concurrency'], 'different formal rollout lane limits')
+    return dict(limits)
 
 
 def endpoint(config, request, root):
@@ -250,7 +262,7 @@ def idle(url, timeout):
     raise ValueError('resident TP4 did not drain within the configured timeout')
 
 
-def lease_plan(config, provider, fence, owner, binding):
+def lease_plan(config, provider, fence, owner, binding, *, same_host=False):
     spec, _ = settings(config)
     service = read(provider['service_config'])
     ready = read(provider['service_ready'])
@@ -258,6 +270,9 @@ def lease_plan(config, provider, fence, owner, binding):
     (fence/'activation').mkdir(parents=True, exist_ok=True)
     remote_seed = dict(path=provider['guard_path'], host=provider['host'], ssh=spec['ssh'],
                        hot_root=str(Path(provider['remote_hot_parent'])/owner))
+    if same_host:
+        # Use the original local guard program; it probes the same held inode.
+        remote_seed['transport']='local_cpu_control'
     seed = dict(remote_provider_guard=remote_seed, storage=mode['storage'],
                 authority=dict(run_id=owner))
     with provider_modules() as (_, _, ready_mode, _):
@@ -436,11 +451,117 @@ def project_screen_parser(source,spec):
         source['capture'][key]=spec[key]
 
 
-def capture(config, request_ref, request, root):
+def preparation_root(root, source, session, request_ref, request, config):
+    """Retain partial CPU preparation when the same remote lease gets a new local epoch."""
+    import fcntl
+    from iteration import original_controller
+    from session_lease import FIELDS
+
+    if not session:
+        return root
+    current = source['lease_fence']['owner_ref']
+    while (root/'CAPTURE.json').is_file():
+        old_ref = pin(root/'CAPTURE.json')
+        old = read(old_ref)
+        old_owner = old['lease_fence']['owner_ref']
+        if old_owner == current:
+            break
+        cohort = root/'cohort'
+        assert_root = dict(source, output_root=str(cohort),
+                           lease_fence=dict(source['lease_fence'], root=str(root/'lease'), owner_ref=old_owner))
+        # Older CPU snapshots could carry a deliberately read-only authority.
+        # Compare against that exact input, never a different live authority.
+        initial = read(request['input_ref'])
+        initial_authority = initial['authorization']
+        if old['authorization'] == initial_authority and initial_authority['model_calls'] is False:
+            assert_root['authorization'] = initial_authority
+        if old['budget'] == initial['budget'] and 'native_logical_tokens_upper' not in initial['budget']:
+            assert_root['budget'] = initial['budget']
+        require(old == assert_root, 'preparation changed beyond the local lease epoch')
+        now, before = read(current), read(old_owner)
+        require(all(before[k] == now[k] for k in ('identity','iteration_ref','boot'))
+                and now['identity'] == {k:read(session['root']/'REMOTE-LEASE.json')['state'][k] for k in FIELDS},
+                'preparation belongs to a different resource lease')
+        # The iteration guard is held; no old cohort or admission writer may
+        # be live. RUN-BOOT is committed before any lane is allowed to start.
+        with ExitStack() as guards:
+            for path in [cohort/'COHORT.guard', *cohort.glob('lane-*.guard')]:
+                guard = guards.enter_context(path.open('ab'))
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            handoff = root/'CPU-PREPARATION-SUCCESSOR.json'
+            fence = root/'lease'
+            failure = None
+            if fence.exists():
+                drain = read(fence/'DRAIN')
+                failure = drain.get('failure_ref')
+                require(drain['reason']=='resident lane failed' and failure and read(failure)['traceback']
+                        and read(fence/'REMOTE-LEASE.json')==read(session['root']/'REMOTE-LEASE.json'),
+                        'capture failure is outside the original lease')
+            preparation_files = {'BUSINESS.json', 'LANE.json', 'assets.sqlite', 'assets.sqlite-shm', 'assets.sqlite-wal'}
+            require((not (cohort/'CAPTURE-LEASE.json').exists() or failure)
+                    and not (root/'DRAINED.json').exists()
+                    and all(not p.is_symlink() and (p.is_dir() or p.name in preparation_files)
+                            for p in (cohort/'groups').rglob('*')), 'started capture requires original reconciliation')
+            if handoff.is_file():
+                evidence = read(handoff)
+                require(evidence['prior_capture'] == old_ref and evidence['request_ref'] == request_ref
+                        and evidence['usage'] == request['usage_before'], 'different preparation handoff')
+            else:
+                session['local'].check_local()
+                usage = original_controller().usage(config)
+                require(usage['unknown'] == 0 and usage == request['usage_before'],
+                        'request usage changed; reconcile original capture')
+                write(handoff, dict(request_ref=request_ref, prior_capture=old_ref, usage=usage,
+                                    owner_ref=current, remote_lease=pin(session['root']/'REMOTE-LEASE.json'),
+                                    failure_ref=failure))
+        # Fixed child name means an interruption after receipt creation still
+        # selects the same output directory and the same parent mailbox.
+        root /= 'cpu-preparation'
+    return root
+
+
+def capture_authority(config, request):
+    from datetime import datetime, timezone
+    ref = request['authorization_ref']
+    require(ref == config['authorization_ref'] and request['registry'] == config['registry']
+            and ref == config['registry']['authority_ref'], 'capture authority is outside the original ledger')
+    auth = read(ref)
+    expiry = datetime.fromisoformat(auth['expires_at'])
+    require(auth['model_calls'] is True and expiry > datetime.now(timezone.utc)
+            and expiry.timestamp() == config['deadline_epoch'], 'formal capture authority missing or expired')
+    return dict(auth, native_training=False)
+
+
+def capture_budget(config, request, source):
+    # CPU capacity profiles size rollout; the iteration owns the optimizer
+    # allowance. Bring both together before entering the original CaptureLease.
+    from budget_counts import logical_count
+    budget = dict(source['budget'])
+    native = logical_count(config['stage_budgets']['update']['tokens_upper'])
+    native = budget.setdefault('native_logical_tokens_upper', native)
+    require(type(native) is int and native >= 0 and
+            budget['capture_logical_tokens_upper'] * 3 <= request['budget']['tokens_upper'] and
+            budget['max_requests'] <= request['budget']['requests_upper'] and
+            budget['total_tokens'] == config['budget']['total_tokens'],
+            'capture/optimizer budget differs from the sealed iteration')
+    return budget
+
+
+def capture(config, request_ref, request, root, *, prepare_only=False):
     spec, provider = settings(config)
     source = copy.deepcopy(read(request['input_ref']))
     witness = read(request['endpoint_witness_ref'])
     providers = lane_providers(config,spec,provider)
+    from capture_stage import bounded, finite_admission, finite_placement, prepare_bounded
+    finite=spec.get('finite_capture')
+    if 'finite_sources' in spec:
+        finite=spec['finite_sources'][str(request['sequence'])]
+    if finite is not None:
+        finite_placement(finite)
+        require(finite['run']==config['run_id'] and
+                all(read(p['service_config'])['host_boot_id']==finite['producer_boot'] for p in providers.values()),
+                'finite capture must run on the same host and boot as its serving lanes')
+        source['finite_capture']=finite
     require(source['prepare_mode'] == 'full_train_screen' and source.get('sampled_window_ref')
             and source['policy']['current_ref'] == request['policy_ref']
             and source['execution_registry'] == config['registry']
@@ -454,8 +575,9 @@ def capture(config, request_ref, request, root):
     session_owner=get(config) if enabled(config) else None
     if session_owner:
         remote,ready,service=(session_owner[k] for k in ('remote','ready','service'))
-    else:remote, ready, service = lease_plan(config, provider, fence, owner, dict(request_ref=request_ref))
-    urls={k:f"http://127.0.0.1:{p['local_port']}" for k,p in providers.items()}
+    else:remote, ready, service = lease_plan(config, provider, fence, owner, dict(request_ref=request_ref),same_host=finite is not None)
+    port='remote_port' if finite is not None else 'local_port'
+    urls={k:f"http://127.0.0.1:{p[port]}" for k,p in providers.items()}
     source.update(output_root=str(cohort), cohort_id='dp8-'+request_ref['sha256'][:20],
         lease_fence=dict(root=str(fence), remote=remote, safety_seconds=spec['safety_seconds']))
     if session_owner:source['lease_fence'].update(session_owner['source'],root=str(fence))
@@ -475,19 +597,38 @@ def capture(config, request_ref, request, root):
     if spec.get('continuous_training'):
         project_screen_parser(source,spec)
     if 'dispatch_unit' in spec:source['capture']['dispatch_unit']=spec['dispatch_unit']
-    source['capture'].update(lanes=list(providers),episode_concurrency={k:spec['episode_concurrency'] for k in providers},
+    source['capture'].update(lanes=list(providers),episode_concurrency=lane_limits(spec,providers),
         endpoint_policy_ref=request['endpoint_witness_ref'],lane_transports={k:dict(
             local_endpoint=urls[k]+'/v1/chat/completions',remote_endpoint=read(p['service_ready'])['endpoint'])
             for k,p in providers.items()})
     source['policy']['runtime_evidence_ref'] = request['endpoint_witness_ref']
+    source['authorization'] = capture_authority(config, request)
+    source['budget'] = capture_budget(config, request, source)
+    root = preparation_root(root, source, session_owner, request_ref, request, config)
+    cohort = root/'cohort'
+    cohort.mkdir(parents=True, exist_ok=True)
+    fence = root/'lease'
+    source['output_root'] = str(cohort)
+    source['lease_fence']['root'] = str(fence)
     source_ref = write(root/'CAPTURE.json', source)
-    from capture_stage import bounded
     from iteration import original_controller
     from provider_policy import observe_resident
     terminal = root/'DRAINED.json'
     if not terminal.exists():
         prepared=root/'PREPARED.json'
-        if not prepared.exists() and not (cohort/'RUN-BOOT.json').exists():
+        if finite is not None:
+            prepared_ref=prepare_bounded(source_ref,cohort)
+            if prepare_only:
+                return prepared_ref
+            registration=Path(finite['registration_root'])/'REGISTERED.json'
+            until=min(config['deadline_epoch']-time.time(),finite['wait_seconds'])+time.monotonic()
+            while not registration.is_file():
+                if session_owner:session_owner['local'].check_local()
+                remaining=until-time.monotonic()
+                require(remaining>0,'finite registration not ready; retain original prepared window')
+                time.sleep(min(remaining,finite['poll_seconds']))
+            finite_admission(finite,cohort)
+        elif not prepared.exists() and not (cohort/'RUN-BOOT.json').exists():
             result=bounded(source_ref, cohort, 'prepare')
             require(result['can_dispatch'] is True,'capture preparation incomplete')
             write(prepared,dict(source=source_ref,input=pin(cohort/'INPUT.json'),
@@ -510,8 +651,9 @@ def capture(config, request_ref, request, root):
                 with provider_modules() as (_, data_provider, _, _):
                     active=(dict(lane=lane,activation_ref=read(witness['lanes'][lane])['activation_ref']) if session_owner else observe_resident(call,directory,session,'open'))
                     write(directory/'PROVIDER-ACTIVE.json',active)
-                    tunnel=data_provider.tunnel(dict(provider=p,remote_provider_guard=remote),directory)
-                stack.callback(close_tunnel,tunnel)
+                    if finite is None:
+                        tunnel=data_provider.tunnel(dict(provider=p,remote_provider_guard=remote),directory)
+                        stack.callback(close_tunnel,tunnel)
                 sessions.append((call,directory,session))
             if (fence/'DRAIN').exists() or (fence/'LEASE-LOST.json').exists():
                 for url in urls.values():idle(url,spec['drain_timeout_seconds'])
@@ -532,6 +674,7 @@ def capture(config, request_ref, request, root):
                   request_ref=request_ref,generation_closed_ref=result['generation_closed_ref'],
                   closed_lanes={c['provider']['lane']:pin(d/'PROVIDER-CLOSED.json') for c,d,_ in sessions}))
     evidence = read(terminal)
+    require(not prepare_only,'cannot prepare a terminal capture')
     result = read(root/'GENERATION-RESULT.json')
     require(evidence['request_ref'] == request_ref and
             evidence['generation_closed_ref'] == result['generation_closed_ref'],
@@ -559,3 +702,97 @@ def run(config, request_ref, directory):
         payload = capture(config, request_ref, request, root)
     write(Path(directory)/'RESPONSE.json', dict(status='complete', fixture=False,
           request_ref=request_ref, **payload))
+
+
+def produce(iteration_path, experiment_path, site, *, prepare_only=False):
+    """Use the original mailbox for rollout only; the resident actor owns updates."""
+    import fcntl
+    from multimodal_jev.local_config import load_config
+    from capture_stage import finite_placement
+    from iteration import stage_request,request
+    from storage import configure_scope,environment
+    experiment,provenance=load_config(experiment_path,site)
+    require(experiment['schema']=='finite-experiment-v1','expected the unified finite experiment')
+    plan=experiment['producer_plan'];placement=experiment['capture_placement']
+    finite_placement(placement)
+    source_rows=experiment['capture_requests'];sessions=plan['capture_sessions']
+    require(set(source_rows)==set(sessions) and placement['source'] in source_rows and
+            all(type(r['sequence']) is int and r['sequence']>0 for r in source_rows.values()) and
+            len({r['sequence'] for r in source_rows.values()})==len(source_rows),
+            'one original capture request is required per configured source')
+    config=read(pin(iteration_path));root=Path(config['output_root'])
+    require(root.is_absolute() and root==root.resolve() and config['run_id']==plan['run']==placement['run']
+            and plan['stream']==placement['stream'] and plan['output_root']==placement['registration_root']
+            and config['formal_rollout'].get('continuous_training')
+            and not config['formal_rollout'].get('resource_session') and
+            'timeshared_lanes' not in config['formal_rollout'],
+            'finite producer requires a dedicated original rollout configuration')
+    configure_scope(root,config['client_storage_bytes'],config['run_id']+':client',placement['producer_boot'],
+                    noncheckpoint_limit_bytes=config.get('client_noncheckpoint_limit_bytes'))
+    environment(root,config['client_storage_bytes'])
+    with (root/'iteration.guard').open('ab') as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        require(not (root/'CURSOR.json').exists(),'original training iteration already owns this namespace')
+        spec=dict(config['formal_rollout'],finite_sources={
+            str(row['sequence']):dict(placement,source=name) for name,row in source_rows.items()})
+        config=dict(config,formal_rollout=spec)
+        # Preserve original stage_request's configuration hash across restarts.
+        intent=write(root/'FINITE-PRODUCER-CONFIG.json',config)
+        write(root/'FINITE-PRODUCER.json',dict(original=pin(iteration_path),iteration=intent,
+              provenance=provenance,requests=source_rows))
+        config['_path']=intent['path']
+        requests=[]
+        before=None
+        for name,row in sorted(source_rows.items(),key=lambda item:item[1]['sequence']):
+            sequence=row['sequence'];input_ref=row['input_ref'];witness=row['endpoint_ref']
+            mailbox=root/'mailbox'/f'{sequence:04d}-capture'
+            marker=mailbox/'REQUEST.json'
+            if marker.exists():
+                value=read(marker)
+            else:
+                value=stage_request(config,sequence,'capture',input_ref,plan['policy_ref'],witness)
+                before=value['usage_before'] if before is None else before
+                require(value['usage_before']==before,'request usage changed during registration')
+            cohort=Path(value['output_root'])/'cohort'
+            require(value['config_ref']==intent and value['input_ref']==input_ref
+                    and value['policy_ref']==plan['policy_ref'] and value['endpoint_witness_ref']==witness
+                    and str(cohort)==sessions[name]['capture_root'],'finite original request differs')
+            requests.append((name,row,marker,value))
+        if before is not None:
+            require(not any((m.parent/'RESPONSE.json').exists() for _,_,m,_ in requests) and
+                    before['cost_units']+sum(v['budget']['tokens_upper'] for _,_,_,v in requests)
+                    <=config['budget']['total_tokens'],'combined rollout reservation exceeds the original budget')
+        for _,_,marker,value in requests:
+            write(marker,value)
+        for _,_,marker,value in requests:
+            ref=pin(marker)
+            output=Path(value['output_root'])
+            if not (output/'DRAINED.json').exists():
+                capture(config,ref,value,output,prepare_only=True)
+        if prepare_only:
+            return dict(prepared=len(requests),dispatch=False)
+        archive=Path(experiment['consumer']['archive_root'])
+        require(str(archive)==experiment['roles']['archive']['archive_root'] and archive.is_absolute()
+                and archive==archive.resolve(),'inconsistent archive binding')
+        fs=os.statvfs(archive if archive.is_dir() else archive.parent)
+        budget=experiment['roles']['archive']['archive_workload_bytes']
+        require(type(budget) is int and budget>=0 and fs.f_blocks>0 and fs.f_files>0 and fs.f_favail>=0
+                and fs.f_favail/fs.f_files>=.05
+                and fs.f_bavail*fs.f_frsize>=max(20*1024**3,.1*fs.f_blocks*fs.f_frsize)+budget,
+                'archive reserve insufficient or inode availability unknown; keep prepared requests')
+        done={}
+        for name,row,marker,value in requests:
+            request(config,root,row['sequence'],'capture',row['input_ref'],plan['policy_ref'],row['endpoint_ref'])
+            done[name]=pin(marker.parent/'RESPONSE.json')
+        return write(root/'FINITE-PRODUCER-CLOSED.json',dict(responses=done,unknown_requests=0))
+
+
+if __name__=='__main__':
+    import argparse
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--iteration',type=Path,required=True)
+    p.add_argument('--experiment',type=Path,required=True)
+    p.add_argument('--site',type=Path,required=True)
+    p.add_argument('--prepare-only',action='store_true')
+    a=p.parse_args()
+    print(json.dumps(produce(a.iteration,a.experiment,a.site,prepare_only=a.prepare_only)))
