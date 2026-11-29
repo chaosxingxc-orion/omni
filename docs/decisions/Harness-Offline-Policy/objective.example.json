@@ -1,0 +1,19 @@
+{
+  "status": "design_example_not_a_training_release",
+  "algorithm": "harness_verified_policy_improvement",
+  "termination": "native_harness",
+  "action_identity": "raw_complete_reply_token_ids_including_stop",
+  "policies": {"anchor": "accepted_checkpoint", "candidate": "proposed_checkpoint", "probability": "actual_sampling_distribution"},
+  "tasks": {
+    "P": {"primary": "gold_rank_utility", "position_scores": [1,0.75,0.5], "miss": 0, "guard": "top3_coverage"},
+    "S1": {"primary": "fold_type_fbeta", "beta": 2, "guard": "annotated_type_recall"},
+    "S2": {"primary": "supplied_value_multiset_f1", "guard": "nonempty_value_recall", "mask_missing": true},
+    "D": {"primary": "evidence_reachable_choice", "mask_unreachable_component": true, "guard": "valid_evidence_refs"},
+    "system": {"primary": "recording_joint_exact", "guards": ["intent_accuracy", "valid_answer_rate", "official_corpus_slu_f1"]}
+  },
+  "proposal": {"mode": "finite_kl_tilt_keep_residual_mass", "temperature": 0.5, "max_kl_per_input_coarse_events": 0.05},
+  "training": {"loss": "known_events_plus_one_residual_bucket_forward_kl", "persist_old_scores_only_for_identical_policy_and_state": true},
+  "gain": {"min_lower_gain": 0, "strict_for_primary": true, "guard_margin": 0, "unknown_return_range": [0,1]},
+  "discovery": {"generated_branches_per_cycle": 0, "on_unresolved": "hold_anchor_and_report", "priority": "population_weight_times_bound_width_per_estimated_cost"},
+  "promotion": {"same_harness_and_serving_policy": true, "development_population": "full_official_DEV", "test_selection": false}
+}
