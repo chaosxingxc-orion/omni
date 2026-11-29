@@ -1,0 +1,60 @@
+{
+  "schema": "system-rl-package-flow-design-v1",
+  "status": "illustrative_not_dispatchable",
+  "scope": "S2",
+  "objective_ref": "objective.example.json",
+  "site_bindings": {
+    "producer_pool": "inference_pool",
+    "training_pool": "fsdp_training_pool",
+    "producer_hot": "inference_local_durable",
+    "consumer_hot": "training_local_durable",
+    "archive_writer": "validated_independent_client",
+    "archive_read_root": "immutable_project_archive",
+    "queue_connection": "site_event_transport",
+    "capacity_and_retention": "site_storage_policy",
+    "leases_and_timeouts": "site_guard_policy"
+  },
+  "source_refs": {
+    "training_roster": "sealed_train_roster",
+    "harness_environment": "frozen_workflow_and_knowledge",
+    "upstream_policy_vector": "accepted_parent_vector",
+    "actor_training_profile": "resolved_actor_profile",
+    "inference_profile": "paired_inference_profile"
+  },
+  "packaging": {
+    "distinct_recordings_per_full_package": 128,
+    "packages_per_policy_release": 8,
+    "final_generation": "commit_sealed_remainder",
+    "allow_cross_generation_gradient_accumulation": false
+  },
+  "consume": {
+    "order": "sealed_roster_ordinal",
+    "prefetch_packages": 2,
+    "lag_generations_allowed_for_fresh_production": 0,
+    "historical_samples": "offline_only_with_provenance",
+    "training_target_anchor": "frozen_for_generation",
+    "recovery_checkpoint_every_packages": 8
+  },
+  "notifications": {
+    "delivery": "at_least_once",
+    "inbox_ack": "after_local_durable_registration",
+    "partition_key": ["run", "stream"],
+    "package_channel": "trajectory_ready",
+    "release_channel": "actor_release",
+    "receipt_channel": "actor_applied"
+  },
+  "flow_control": {
+    "archive_backlog_bytes": "from_capacity_and_retention",
+    "pending_packages_high_water": 4,
+    "pending_packages_low_water": 2,
+    "protect_uncommitted_sources": true
+  },
+  "cutover": {
+    "trigger": "committed_generation_boundary",
+    "require_boundary_checkpoint_archived": true,
+    "adapter_source": "boundary_checkpoint",
+    "expected_parent": "last_applied_policy",
+    "cache_action": "drain_invalidate_reload_confirm",
+    "required_receipts": "all_admitted_active_replicas"
+  }
+}
