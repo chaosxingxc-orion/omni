@@ -30,8 +30,13 @@ def materialize(cfg,screen,dest,visible):
     rem=cnt.copy();used=Counter();draws=[]
     for j,i in enumerate(ix):
         k=status[i];row=src['draws'][i];inclusion=cnt[k]/pop[k]
-        draws.append(dict(row,draw_index=j,cell=dict(row['cell'],outcome=k),inclusion_probability=inclusion,
-            conditional_record_probability=(rem[k]/(n-j))/(pop[k]-used[k]),random_output_position_probability=inclusion/n,
+        # One source (SLURP); the shuffled stratum allocation and the remaining
+        # candidates in that stratum determine the conditional record probability.
+        require(row['cell']['source']=='SLURP','unexpected source for single-source sampling')
+        q=(rem[k]/(n-j))/(pop[k]-used[k])
+        draws.append(dict(row,draw_index=j,cell=dict(row['cell'],outcome=k),cell_draw_index=used[k],
+            conditional_source_probability=1.,conditional_within_cell_probability=q,
+            inclusion_probability=inclusion,conditional_record_probability=q,random_output_position_probability=inclusion/n,
             probability_scope='frozen S2 measured stratum; random draw without replacement'))
         used[k]+=1;rem[k]-=1
     dest.mkdir(parents=True,exist_ok=True);receipt=publish('SCREEN-SAMPLE.json',dict(a,blocks=hashes,config_sha256=rawcfg))

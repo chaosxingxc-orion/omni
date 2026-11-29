@@ -33,6 +33,21 @@ def validate(spec, read, pin):
                 or any(counts[k]*sum(weights.values())!=ds['count']*weights[k] for k in weights)
                 or proof['sample_refs']!=[r['record_ref'] for r in selection['draws']]):
             raise ValueError('formal S2 training requires measured hard/easy selection')
+        # Check the publisher/loader contract once, before allocating the actor.
+        from collections import Counter
+        used=Counter(); population=proof['population']; size=ds['count']
+        for j,row in enumerate(selection['draws']):
+            k=row['cell']['outcome']
+            if k not in counts or used[k]>=counts[k] or counts[k]>population[k]:
+                raise ValueError('invalid measured slot stratum')
+            q=((counts[k]-used[k])/(size-j))/(population[k]-used[k])
+            inclusion=counts[k]/population[k]
+            if (row['cell']['source']!='SLURP' or row.get('cell_draw_index')!=used[k]
+                    or row.get('conditional_source_probability')!=1.
+                    or row.get('conditional_within_cell_probability')!=q or row.get('conditional_record_probability')!=q
+                    or row.get('inclusion_probability')!=inclusion or row.get('random_output_position_probability')!=inclusion/size):
+                raise ValueError('invalid measured slot sampling probabilities at draw '+str(j))
+            used[k]+=1
     if (not spec['formal_sampled'] or ds['schema']!='frozen-sampled-query-dataset-v1' or ds['fresh_actions'] is not False
             or selection['historical_actions_are_behavior'] is not False or ds['sampling']['node']!=node or node not in ('S1','S2') or (node=='S2' and not first)
             or ds['sampling']['split']!='TRAIN' or ds['sampling']['replacement']!='forbid'

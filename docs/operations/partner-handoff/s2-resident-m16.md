@@ -9,3 +9,5 @@ S2 在冻结 S1 提供的 TRAIN 输入上训练。20,150 条录音共产生 21,3
 首次正式派发误把 21,358 个候选分支当成训练集，已在首步更新前停止，优化器更新数为 0。正式样本须来自冻结 S1 在 TRAIN 的真实输出。75,610 条 selection 录音中，55,460 条 S1 判空，20,150 条进入 S2。冻结 S2 对 21,358 个候选分支执行确定性模型评测；在可观测金标上，值多重集匹配的作为简单例，未匹配或模型回复不可解析的作为难例。无监督和服务未决均不当作难例。以（录音，槽类型）为单位按难易 4:1、固定 seed 无放回抽取，不设固定总数。正式 RL 只接收封存名单。
 
 冻结 S2 实测 21,358 / 21,358 个分支：难例 5,881、简单例 15,477。无放回封存 5,880 难 + 1,470 易 = 7,350 个不同分支，覆盖 7,208 条不同 TRAIN 录音，精确 80:20。训练容器预检实读封存数据、准备首窗，整轮 230 窗。
+
+The first measured window passed same-action alignment (maximum absolute difference 0) but stopped before the first update: the training consumer required both factors of the sampling probability. The materializer now records both and admission checks the full list once. All 7,350 branch identities and their order match the previous release; screening was not repeated.
