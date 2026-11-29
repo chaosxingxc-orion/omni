@@ -120,10 +120,14 @@ class Flow:
                   'ready receipt without intact verified object')
             return manifest
         if not obj.exists():
-            with temporary(obj.parent) as (tmp,f),open_source() as src:
+            with temporary(obj.parent) as (tmp,f):
                 h=hashlib.sha256();size=0
-                for block in iter(lambda:src.read(1024*1024),b''):
-                    h.update(block);size+=len(block);f.write(block)
+                with open_source() as src:
+                    for block in iter(lambda:src.read(1024*1024),b''):
+                        size+=len(block)
+                        check(size<=manifest['bytes'],'source exceeded sealed length')
+                        h.update(block);f.write(block)
+                # A streamed reader must exit successfully before any CAS member is installed.
                 check(size==manifest['bytes'] and h.hexdigest()==manifest['content'],'incomplete/corrupt replica')
                 f.flush();os.fsync(f.fileno());install(tmp,obj)
         check(obj.stat().st_size==manifest['bytes'],'archive object changed')

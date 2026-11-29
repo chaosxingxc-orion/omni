@@ -5,9 +5,32 @@ import io
 import json
 import tarfile
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from finite_resident import close_shared_boundary
-from package_flow import put
+from finite_groups import identity
+from package_flow import Flow,put
+
+
+def closed_stream_exit(root):
+    member=dict(recording='fixture',group='fixture')
+    slots=[[member]]
+    flow=Flow(dict(run='fixture',stream='P',generation=0,anchor=identity('policy'),contract=identity('contract'),
+                   validator='fixture',publisher='fixture',scope='P',slots=slots,fence='fixture',
+                   roster_digest=identity(slots),environment_digest=identity('env'),upstream_vector_digest=identity('upstream')))
+    hot=root/'source';archive=root/'test-archive'
+    m=flow.seal(hot,0,[dict(member,node='P',anchor=flow.g['anchor'])],fence='fixture')
+    obj=hot/'payload'/m['content']
+    @contextmanager
+    def failed_stream():
+        with obj.open('rb') as f:yield f
+        raise ValueError('transport terminal error')
+    try:flow.archive(archive,0,m,failed_stream,admit_writer=lambda:None)
+    except ValueError as error:assert str(error)=='transport terminal error'
+    else:raise AssertionError('an unsuccessful source published archive state')
+    assert obj.is_file() and not (archive/'payload'/m['content']).exists() and not flow.index(archive,'ready',0).exists()
+    flow.archive(archive,0,m,lambda:obj.open('rb'),admit_writer=lambda:None)
+    assert flow.index(archive,'ready',0).is_file()
 
 
 def run():
@@ -24,6 +47,7 @@ def run():
         pub=write(out/'publication.json',dict(checkpoint_ref=ref))
         return write(out/'policy.json',dict(publication_ref=pub,asset_manifest_ref=write(out/'assets.json',{})))
     with tempfile.TemporaryDirectory() as tmp:
+        closed_stream_exit(Path(tmp))
         for n in (0,1):
             root=Path(tmp)/'results'/f'{n:06d}';cp=root/f'step-{n+1}'
             obs=write(root/'OBSERVATION.json',{'step':n+1})
@@ -45,7 +69,8 @@ def run():
             try:reader.emit(root,io.BytesIO(),1<<20)
             except (AssertionError,ValueError):pass
             else:raise AssertionError('corrupted checkpoint shard accepted by original reader')
-    return dict(archive_reader='original resident CAS',cpu_boundaries=2,only_tail_proposed=True,corruption_rejected=True)
+    return dict(archive_reader='original resident CAS',cpu_boundaries=2,only_tail_proposed=True,
+                corruption_rejected=True,failed_stream_did_not_publish=True)
 
 
 if __name__=='__main__':print(json.dumps(run(),sort_keys=True))
