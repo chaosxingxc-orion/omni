@@ -1,0 +1,43 @@
+{
+  "schema": "omni-harness-recording-group-v1",
+  "usage": "synthetic_contract_example_only",
+  "split": "TRAIN",
+  "recording_id": "demo-01",
+  "population": {"stratum": "example", "weight": 1, "unit": "recording"},
+  "context": {
+    "audio_feature_ref": "fixture:audio-01",
+    "processor_ref": "fixture:processor",
+    "harness_ref": "fixture:workflow",
+    "supply_ref": "fixture:retrieved-and-default-cards-as-served",
+    "environment": "deterministic_given_materialized_supply",
+    "anchor_policy_vector_ref": "fixture:accepted-anchor",
+    "scorer_ref": "fixture:joint-exact",
+    "sampler_ref": "fixture:full-support",
+    "stop_ids": [99]
+  },
+  "states": {
+    "p":  {"node":"P",  "parents":[],              "input_ref":"fixture:p-online-topk"},
+    "s1": {"node":"S1", "parents":[],              "input_ref":"fixture:s1-fold-destination"},
+    "s2": {"node":"S2", "parents":["has"],         "input_ref":"fixture:s2-destination-from-has"},
+    "d1": {"node":"D",  "parents":["intent","has","value"], "input_ref":"fixture:d-with-destination"},
+    "d0": {"node":"D",  "parents":["intent","none"], "input_ref":"fixture:d-without-slot"}
+  },
+  "actions": {
+    "intent":{"state":"p",  "tokens":[11,99],"anchor_token_logp":[-0.1823215567939546,-0.04082199452025517],"parsed":"intent in top 3"},
+    "has":   {"state":"s1", "tokens":[21,99],"anchor_token_logp":[-0.4700036292457356,-0.04082199452025517],"parsed":"destination present"},
+    "none":  {"state":"s1", "tokens":[22,99],"anchor_token_logp":[-1.1631508098056809,-0.04082199452025517],"parsed":"no types"},
+    "value": {"state":"s2", "tokens":[31,99],"anchor_token_logp":[-0.24686007793152578,-0.04082199452025517],"parsed":"destination = Paris"},
+    "yes":   {"state":"d1", "tokens":[41,99],"anchor_token_logp":[-0.6523251860396901,-0.04082199452025517],"parsed":"book ticket; destination = Paris"},
+    "omit":  {"state":"d1", "tokens":[42,99],"anchor_token_logp":[-1.3454723665996355,-0.04082199452025517],"parsed":"book ticket; no slot"},
+    "empty": {"state":"d0", "tokens":[43,99],"anchor_token_logp":[-0.6523251860396901,-0.04082199452025517],"parsed":"book ticket; no slot"}
+  },
+  "offline": {
+    "annotation_ref":"fixture:intent-book-ticket-and-destination-paris",
+    "label_mask":{"intent":true,"slots":true},
+    "leaves":[
+      {"id":"filled","actions":["intent","has","value","yes"],"route":"s2_called","origin":"fixture_observed_shape","terminal":"valid","joint_exact":1},
+      {"id":"omitted","actions":["intent","has","value","omit"],"route":"s2_called","origin":"fixture_replayed_shape","terminal":"valid","joint_exact":0},
+      {"id":"unrouted","actions":["intent","none","empty"],"route":"s2_not_scheduled","origin":"fixture_replayed_shape","terminal":"valid","joint_exact":0}
+    ]
+  }
+}
