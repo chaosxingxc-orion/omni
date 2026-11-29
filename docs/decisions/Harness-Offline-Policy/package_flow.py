@@ -1,0 +1,151 @@
+"""Per-package CAS/outbox and ordinal inbox. No model, launcher or optimizer here.
+The archive/index is written only by the separately admitted archive client.
+Trusted roots are deployment bindings, never supplied by messages. All indexes
+are immutable, small, and replayable. No pickle or shell in the transport.
+"""
+import hashlib
+import json
+import os
+import tempfile
+from pathlib import Path
+from contextlib import contextmanager
+from finite_groups import identity
+from reward_kernel import check
+
+
+def encode(obj):
+    return (json.dumps(obj,separators=(',',':'),sort_keys=True,ensure_ascii=False,allow_nan=False)+'\n').encode()
+
+
+def read(path):return json.loads(path.read_bytes())
+
+
+def syncdir(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+
+def mkdir(path):
+    if path.is_dir():return
+    mkdir(path.parent)
+    path.mkdir(exist_ok=True);syncdir(path.parent)
+
+
+@contextmanager
+def temporary(parent):
+    mkdir(parent);fd,name=tempfile.mkstemp(dir=parent,prefix='.pending-')
+    try:
+        with os.fdopen(fd,'wb') as f:yield Path(name),f
+    finally:Path(name).unlink(missing_ok=True)
+
+
+def install(tmp,path):
+    mkdir(path.parent)
+    try:os.link(tmp,path)
+    except FileExistsError:return False
+    syncdir(path.parent);return True
+
+
+def put(path,doc):
+    if not path.exists():
+        with temporary(path.parent) as (tmp,f):
+            f.write(encode(doc));f.flush();os.fsync(f.fileno());install(tmp,path)
+    check(read(path)==doc,'immutable slot or receipt conflict')
+    return doc
+
+
+def validated_generation(g):
+    required=('run','stream','generation','anchor','contract','validator','publisher','scope','slots','fence',
+              'roster_digest','environment_digest','upstream_vector_digest')
+    check(all(k in g for k in required) and type(g['generation'])==int and g['generation']>=0
+          and all(isinstance(g[k],str) and g[k] for k in ('run','stream','scope','fence','validator','publisher')),
+          'incomplete generation identity')
+    for k in ('anchor','contract','roster_digest','environment_digest','upstream_vector_digest'):
+        check(isinstance(g[k],str) and len(g[k])==64 and all(x in '0123456789abcdef' for x in g[k]),'invalid digest: '+k)
+    mixed=g['scope']=='mixed_node'
+    fields={'node','recording','group'} if mixed else {'recording','group'}
+    if mixed:
+        ns=g['nodes']
+        check(isinstance(ns,list) and ns and len(set(ns))==len(ns) and set(ns)<=set(('P','S1','S2','D'))
+              and g['roster_digest']==identity(g['slots']), 'invalid mixed node manifest')
+    check(g['slots'] and all(slot and all(type(s)==dict and set(s)==fields
+                             and (not mixed or s['node'] in ns) for s in slot)
+                             for slot in g['slots']),'missing recording roster')
+    groups=[s['group'] for slot in g['slots'] for s in slot]
+    check(len(set(groups))==len(groups),'state repeated across slots')
+    recordings=[s for slot in g['slots'] for s in set(r['recording'] for r in slot)]
+    check(len(recordings)==len(set(recordings)),'one recording split across packages')
+    return identity(g)
+
+
+class Flow:
+    """Instantiate on an authenticated immutable generation. A single guard owns mutation per role."""
+    def __init__(self,g):
+        self.key=validated_generation(g);self.g=g
+    def slot(self,n):
+        check(type(n) is int and 0<=n<len(self.g['slots']),'slot outside manifest')
+        return self.g['slots'][n]
+    def index(self,root,kind,n):
+        self.slot(n);return root/self.key/kind/('%08d.json'%n)
+    def binding(self,n):
+        return dict(generation=self.key,ordinal=n,anchor=self.g['anchor'],publisher=self.g['publisher'],
+                    fence=self.g['fence'],contract=self.g['contract'],validator=self.g['validator'])
+    def seal(self,root,n,rows,*,fence):
+        check(fence==self.g['fence'],'stale fence')
+        path=self.index(root,'sealed',n);h=hashlib.sha256();length=0
+        with temporary(root/'payload') as (tmp,f):
+            for expected,state in zip(self.slot(n),rows,strict=True):
+                check(all(state[k]==v for k,v in expected.items()) and state['anchor']==self.g['anchor']
+                      and state['node']==expected.get('node',self.g['scope']),'foreign state or changed roster')
+                raw=encode(state);h.update(raw);f.write(raw);length+=len(raw)
+            f.flush();os.fsync(f.fileno());content=h.hexdigest()
+            install(tmp,root/'payload'/content)
+        return put(path,dict(**self.binding(n),content=content,bytes=length,states=len(self.slot(n))))
+    def archive(self,archive,n,manifest,open_source,*,admit_writer):
+        # Site acceptance must run before any archive writes. Source stream can be
+        # remote; reader and bound producer manifest come from the same sealed return.
+        admit_writer()
+        path=self.index(archive,'ready',n)
+        self._check_manifest(manifest,n)
+        if path.exists():
+            check(read(path)==manifest,'archive slot conflict');return manifest
+        obj=archive/'payload'/manifest['content']
+        if not obj.exists():
+            with temporary(obj.parent) as (tmp,f),open_source() as src:
+                h=hashlib.sha256();size=0
+                for block in iter(lambda:src.read(1024*1024),b''):
+                    h.update(block);size+=len(block);f.write(block)
+                check(size==manifest['bytes'] and h.hexdigest()==manifest['content'],'incomplete/corrupt replica')
+                f.flush();os.fsync(f.fileno());install(tmp,obj)
+        check(obj.stat().st_size==manifest['bytes'],'archive object changed')
+        return put(path,manifest)  # ready index IS the durable, replayable outbox.
+    def _check_manifest(self,m,n):
+        check(set(m)==set(self.binding(n))|{'content','states','bytes'} and
+              all(m[k]==v for k,v in self.binding(n).items()) and m['states']==len(self.slot(n))
+              and type(m['bytes']) is int and m['bytes']>0 and isinstance(m['content'],str)
+              and len(m['content'])==64 and all(c in '0123456789abcdef' for c in m['content']),'delivery binding mismatch')
+    def admit(self,archive,local,n,message=None):
+        notice=self.index(archive,'ready',n)
+        if not notice.exists():return None
+        m=read(notice);self._check_manifest(m,n)
+        check(message is None or message==identity(m),'message/manifest mismatch')
+        obj=archive/'payload'/m['content']
+        check(obj.is_file() and obj.stat().st_size==m['bytes'],'archive replica unavailable')
+        key={k:m[k] for k in ('content','contract','validator')}
+        put(local/'admitted'/(identity(key)+'.json'),key)
+        put(self.index(local,'inbox',n),dict(manifest=identity(m),key=key))
+        return m
+    def next_package(self,archive,local,n):
+        # Only the original controller supplies n from its live or restored Clock.
+        # A notification arriving out of order never advances that cursor.
+        m=self.admit(archive,local,n)
+        if m is None:return None
+        return m,archive/'payload'/m['content']
+    def record_boundary(self,local,n,checkpoint,step):
+        self.slot(n)
+        check(type(step)==int and step>=0 and isinstance(checkpoint,str) and len(checkpoint)==64
+              and all(c in '0123456789abcdef' for c in checkpoint),'no checkpoint anchor')
+        chain=[read(self.index(local,'inbox',i))['manifest'] for i in range(n+1)]
+        return put(self.index(local,'committed',n),dict(generation=self.key,through=n,step=step,
+                    checkpoint=checkpoint,package_chain=identity(chain)))

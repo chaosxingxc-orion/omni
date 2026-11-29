@@ -107,6 +107,16 @@ def batched_event_kl(logp, target_known, present, residual):
     use=rem>0
     u=torch.where(use,m,-torch.ones_like(m))
     r=torch.where(use,rem,1.)
-    rest=rem*(r.log()-(-u.expm1()).log())
+    # Small known mass: subtracting it from 1 in FP32 discards low bits.
+    # Large known mass: expm1 retains a small complement. Keep the unused
+    # branch in-domain as well, since its derivative participates in autograd.
+    low=u < -math.log(2.)
+    low_u=torch.where(low,u,-torch.ones_like(u))
+    high_u=torch.where(low,-torch.ones_like(u),u)
+    log_p_rest=torch.where(low,torch.log1p(-low_u.exp()),(-high_u.expm1()).log())
+    known_q=q.masked_fill(~present,0.).sum(-1)
+    small_q=use & (known_q<0.5)
+    log_q_rest=torch.where(small_q,torch.log1p(-torch.where(small_q,known_q,0.)),r.log())
+    rest=rem*(log_q_rest-log_p_rest)
     good=(m<=0) & ((~use)|(m<0)) & ((~present)|((x<=0)&~x.isnan())).all(-1)
     return torch.where(good,known+rest,torch.full_like(rest,float('nan')))

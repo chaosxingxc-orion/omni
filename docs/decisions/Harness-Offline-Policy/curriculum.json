@@ -1,0 +1,50 @@
+{
+  "schema": "harness-failure-curriculum-v1",
+  "phases": [
+    {
+      "id": "roots",
+      "nodes": [
+        "P",
+        "S1"
+      ],
+      "node_loss_weights": {
+        "P": 1.0,
+        "S1": 1.0
+      }
+    },
+    {
+      "id": "values",
+      "nodes": [
+        "P",
+        "S1",
+        "S2"
+      ],
+      "s2_parent": "original_fold_exact_nonempty",
+      "node_loss_weights": {
+        "P": 1.0,
+        "S1": 1.0,
+        "S2": 1.0
+      }
+    },
+    {
+      "id": "decision",
+      "nodes": [
+        "D"
+      ],
+      "d_parent": "gold_export_reachable_from_closed_evidence",
+      "node_loss_weights": {
+        "D": 1.0
+      }
+    }
+  ],
+  "p_primary_failure": "miss_top3",
+  "p_rank_2_or_3": "separate_rank_improvement_pool",
+  "s1_correctness": "exact_unique_types_in_actual_fold",
+  "s2_correctness": "exact_supplied_value_multiset",
+  "d_correctness": "native_export_joint_exact",
+  "mining_split": "TRAIN",
+  "mixing_unit": "distinct_recording",
+  "generation_policy": "freeze_accepted_vector",
+  "report_invalid_model_reply_separately": true,
+  "recording_reduction": "mean_active_nodes_then_mean_states_per_node"
+}
