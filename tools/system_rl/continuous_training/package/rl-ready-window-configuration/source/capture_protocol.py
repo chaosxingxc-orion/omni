@@ -256,9 +256,23 @@ def candidate(packet, config, identity, packet_ref=None):
     return _build_candidate(packet,config,identity,packet_ref)
 
 
+def resident_draw_packet(packet,profile,draw,replicate,root_seed,run_id,boot_id):
+    node=packet['stage'];branch=packet['branch'];group=draw['group_id'];eid=group+':e'+str(replicate)
+    seed=int(digest(dict(seed=root_seed,draw=draw['draw_index'],replicate=replicate,node=node,branch=branch))[:15],16)
+    identity=dict(group_id=group,episode_id=eid,node=node,fold=branch if node=='S1' else None,
+                  attempt_id=eid,replicate=replicate,seed=seed,parents=[],run_id=run_id,
+                  boot_id=boot_id,query_id=draw['record']['sample_id'],split='TRAIN')
+    if node=='S2':
+        identity.update(slot_type=branch,parents=[packet['frozen_s1_request_id']])
+    return resident_packet(packet,profile,identity)
+
+
 def resident_packet(packet,config,identity):
     validate_sampling(config)
-    require(identity['split']=='TRAIN' and identity['node']==packet['stage']=='S1','unexpected resident target')
+    require(identity['split']=='TRAIN' and identity['node']==packet['stage'] and packet['stage'] in ('S1','S2'),'unexpected resident target')
+    if packet['stage']=='S2':
+        require(packet['allowed_types']==[packet['branch']] and identity.get('parents')==[packet['frozen_s1_request_id']]
+                and bool(packet['frozen_s1_request_id']), 'S2 requires its actual frozen S1 parent')
     c=_build_candidate(packet,config,identity,None)
     return dict(packet,wire=c['wire'],wire_sha256=c['wire_sha256'],request_id=c['request_id'],
                 fresh_capture_identity=identity,sampling_config_hash=c['sampling_config_hash'],original_packet=packet)

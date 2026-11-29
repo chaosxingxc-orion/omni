@@ -47,7 +47,10 @@ def produce(worker,adapted,spec,command,hot,rank,world,live,sealed):
     collectively(reserve)
     with generation_sources(spec) as runtime:
         from fresh_adapter import scope
-        with scope(),actor_batch_geometry(adapted,spec['actor_batch']['arithmetic']):
+        from contextlib import ExitStack
+        with scope(),ExitStack() as geometries:
+            geometries.enter_context(actor_batch_geometry(adapted,spec['actor_batch']['arithmetic'],
+                rollout_leaves=spec['generation'].get('rollout_prompts_per_rank',1)!=1))
             from fresh_material import node_screen_packet
             from s1_reply_parser import make_parser
             from cohort_io import BASE
@@ -64,42 +67,63 @@ def produce(worker,adapted,spec,command,hot,rank,world,live,sealed):
             with sources(config) as (official,_):
                 verify=command['sequence']==0 and spec['generation'].get('first_window_same_action') is True
                 items=[];observed=[]
-                for offset in range(0,len(groups),world):
-                    owned=offset+rank<len(groups)
-                    d=groups[offset+rank if owned else offset]
-
-                    def prepare():
-                        rec=d['record'];gold=annotation(d,official);origin=origins[rec['recording_ref_id']]
-                        snap=clock['groups'][d['group_id']]['snapshot']
-                        packet=node_screen_packet(d,snap,gold,origin)
-                        require(packet['stage']==node and snap['target_nodes']==[node],'unexpected resident slot target')
-                        packets=[proto.resident_draw_packet(packet,profile,d,i,cfg['seed'],plan['version'],spec['boot_id'])
-                                 for i in range(G)]
-                        gd=root/'groups'/str(d['draw_index'])
-                        assets=cap.wire_assets(packets[0],origin,gd) if owned else None
-                        return gd,packets,cache.prepare(packets[0]),gold,assets
-                    gd,packets,prepared,gold,assets=collectively(prepare)
-                    def bound(value):
-                        agree(value);return value
-                    if not owned:
-                        # Match every FSDP forward with the donor input. Its local generator is
-                        # independent and discarded; publish no packets, actions or charge.
-                        from actor_local_rollout import sample_wire_group
-                        sample_wire_group(worker,adapted,prepared,packets,eos_ids=eos,agree_limits=bound)
-                        group=None
+                from actor_local_rollout import sample_prompt_batch,wire_contract
+                setting=spec['generation'].get('rollout_prompts_per_rank',1)
+                width=(len(groups)+world-1)//world if setting=='macro' else setting
+                require(type(width) is int and width>0,
+                        'invalid rollout prompts per rank')
+                def bound(value):
+                    agree(value);return value
+                def prepare(d,owned):
+                    rec=d['record'];gold=annotation(d,official);origin=origins[rec['recording_ref_id']]
+                    snap=clock['groups'][d['group_id']]['snapshot']
+                    packet=node_screen_packet(d,snap,gold,origin)
+                    require(packet['stage']==node and snap['target_nodes']==[node],'unexpected resident slot target')
+                    packets=[proto.resident_draw_packet(packet,profile,d,i,cfg['seed'],plan['version'],spec['boot_id'])
+                             for i in range(G)]
+                    gd=root/'groups'/str(d['draw_index'])
+                    assets=cap.wire_assets(packets[0],origin,gd) if owned else None
+                    return gd,packets,cache.prepare(packets[0]),gold,assets
+                for offset in range(0,len(groups),world*width):
+                    batch=[]
+                    for start in range(offset,min(len(groups),offset+world*width),world):
+                        owned=start+rank<len(groups)
+                        d=groups[start+rank if owned else start]
+                        pack=collectively(lambda:prepare(d,owned))
+                        batch.append((d,owned,*pack))
+                    if width==1:
+                        sampled=[None]
                     else:
-                        group=generate_recording(worker,adapted,packets,prepared,eos_ids=eos,agree_limits=bound,
-                           actor_receipt=dict(owner,query_draw_id=d['query_draw_id']),policy=policy,
-                           parse=parse,annotation=gold,assets=assets,normalize=cap.normalized)
-                    if verify:
-                        from validate_npu import inputs_for
-                        dev=next(worker.actor.actor_module.parameters()).device
-                        for episode in group['episodes']:
-                            call,=episode['calls']
-                            items.append(inputs_for(prepared,call['token_ids'],adapted,dev))
-                            observed.append(call['behavior_logprobs'])
-                    collectively(lambda:write(gd/'GENERATED.json',group) if owned else None)
+                        def contracts():
+                            cs=[wire_contract(row[3]) for row in batch]
+                            budgets={w['max_tokens'] for w in cs}
+                            require(len(budgets)==1,'mixed decode budgets')
+                            return budgets.pop()
+                        limit=bound(collectively(contracts))
+                        results=sample_prompt_batch(worker,adapted,[row[4] for row in batch],
+                            seeds=[[p['wire']['seed'] for p in row[3]] for row in batch],
+                            max_tokens=limit,eos_ids=eos,temperature=1.,pad_id=worker.tokenizer.pad_token_id)
+                        sampled=[[dict(a,request_id=p['request_id'],wire_sha256=p['wire_sha256'])
+                                  for a,p in zip(actions,row[3],strict=True)] for actions,row in zip(results,batch,strict=True)]
+                    for (d,owned,gd,packets,prepared,gold,assets),draws in zip(batch,sampled,strict=True):
+                        if owned:
+                            group=generate_recording(worker,adapted,packets,prepared,eos_ids=eos,agree_limits=bound,
+                                actor_receipt=dict(owner,query_draw_id=d['query_draw_id']),policy=policy,draws=draws,
+                                parse=parse,annotation=gold,assets=assets,normalize=cap.normalized)
+                        elif draws is None:
+                            from actor_local_rollout import sample_wire_group
+                            sample_wire_group(worker,adapted,prepared,packets,eos_ids=eos,agree_limits=bound)
+                        if verify and owned:
+                            from validate_npu import inputs_for
+                            dev=next(worker.actor.actor_module.parameters()).device
+                            for episode in group['episodes']:
+                                call,=episode['calls']
+                                items.append(inputs_for(prepared,call['token_ids'],adapted,dev))
+                                observed.append(call['behavior_logprobs'])
+                        collectively(lambda:write(gd/'GENERATED.json',group) if owned else None)
                 if verify:
+                    geometries.close()
+                    geometries.enter_context(actor_batch_geometry(adapted,spec['actor_batch']['arithmetic']))
                     import math,torch
                     import torch.distributed as dist
                     from actor_local_rollout import sampling_mode

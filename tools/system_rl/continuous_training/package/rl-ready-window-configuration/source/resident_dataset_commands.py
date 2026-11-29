@@ -87,7 +87,7 @@ def next_window(spec,hot,seq,last_closed,last_ref,prior,policy_ref,zero_refs):
     config.update(output_root=str(cohort),cohort_id=command['run_id']+':'+str(seq))
     config['native']=dict(config['native'],attempt_id=config['cohort_id'])
     config['native'].pop('policy_config_migration_ref',None)
-    config['capture']['seed']=int(digest(dict(seed=g['root_seed'],sequence=seq))[:15],16)
+    config['capture']['seed']=int(digest(dict(seed=g['root_seed'],sequence=seq+g.get('seed_sequence_offset',0)))[:15],16)
     config['capture']['screened_s1_parser_refs']=g['screened_s1_parser_refs']
     official=read(g['official_source_config_ref'])
     official['index_cache_root']=spec['capture_mounts']['logical_roots']['index']

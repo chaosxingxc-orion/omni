@@ -207,10 +207,19 @@ def hf_cached_token_rows(q,k,v,kw,use):
             or kw.get('dropout_p',0.) or kw.get('is_causal')):
         raise ValueError('unexpected HF cached token geometry')
     mask=kw.get('attn_mask')
+    starts=[0]*batch
     if mask is not None:
-        if mask.shape!=(batch,1,1,m) or not (
-                bool(mask.all()) if mask.dtype==torch.bool else mask.is_floating_point() and bool((mask==0).all())):
-            raise ValueError('cached decode requires a fully visible, unpadded prefix')
+        if mask.shape!=(batch,1,1,m):
+            raise ValueError('cached decode mask shape changed')
+        if mask.dtype==torch.bool:
+            visible=mask[:,0,0]
+        elif mask.is_floating_point() and bool(((mask==0)|(mask==float('-inf'))|(mask==torch.finfo(mask.dtype).min)).all()):
+            visible=mask[:,0,0]==0
+        else:
+            raise ValueError('unsupported cached decode attention bias')
+        if not bool(visible[:,-1].all()) or bool((visible[:,:-1] & ~visible[:,1:]).any()):
+            raise ValueError('cached prefix must be contiguous and left padded')
+        starts=(m-visible.long().sum(-1)).tolist()
     if k.shape[1]==32 and not kw.get('enable_gqa'):
         def recover(x):
             group=x.reshape(batch,4,8,m,dim)
@@ -221,7 +230,7 @@ def hf_cached_token_rows(q,k,v,kw,use):
     elif k.shape[1]!=4 or not kw.get('enable_gqa'):
         raise ValueError('invalid cached KV groups')
     return torch.stack([torch.cat([use(q[b,i*8:(i+1)*8].transpose(0,1),
-            k[b,i:i+1].transpose(0,1),v[b,i:i+1].transpose(0,1),[1],[m],
+            k[b,i:i+1,starts[b]:].transpose(0,1),v[b,i:i+1,starts[b]:].transpose(0,1),[1],[m-starts[b]],
             scale=kw.get('scale') or 128**-.5) for i in range(4)],dim=1).transpose(0,1)
             for b in range(batch)])
 

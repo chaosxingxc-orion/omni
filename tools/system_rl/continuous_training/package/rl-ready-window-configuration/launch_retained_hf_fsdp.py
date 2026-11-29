@@ -275,9 +275,17 @@ if spec['generation'].get('rollout_backend')=='resident_hf':
     from run_package import read,pin
     result=validate(spec,read,pin)
     from resident_dataset_commands import next_window
-    initial=spec['initial_actor']; generation=spec['generation']
-    prior=dict(kind='branch_initial',step=0,version=initial['version'],clock=read(initial['clock_ref']))
-    cmd=next_window(spec,Path('/omni-hot'),0,dict(sha256='cpu-readback'),initial['branch_ref'],prior,generation['initial_policy_ref'],[])
+    generation=spec['generation']
+    if 'initial_actor' in spec:
+        initial=spec['initial_actor']
+        prior=dict(kind='branch_initial',step=0,version=initial['version'],clock=read(initial['clock_ref']))
+        anchor=initial['branch_ref']
+    else:
+        anchor=pin(Path(spec['restore_checkpoint']['directory'])/'COMMITTED.json')
+        prior=read(anchor)
+        if anchor['sha256']!=spec['restore_checkpoint']['sha256'] or prior['step']!=spec['continuation']['prior_step']:
+            raise ValueError('wrong preflight checkpoint')
+    cmd=next_window(spec,Path('/omni-hot'),0,dict(sha256='cpu-readback'),anchor,prior,generation['initial_policy_ref'],[])
     pending=read(read(cmd['pending_capture_ref'])['pending_capture_ref'])
     plan=read(pending['selected_cohort_ref'])
     if len(plan['draws'])!=result['groups']:raise ValueError('first window size differs')
@@ -294,12 +302,10 @@ if spec['generation'].get('rollout_backend')=='resident_hf':
                     gold=annotation(draw,bound);origin=read(draw['recording_origin_ref'])
                     clock=read('/omni-hot/windows/000000/cohort/RESERVED-CLOCK.json')
                     packet=node_screen_packet(draw,clock['groups'][draw['group_id']]['snapshot'],gold,origin)
-                    from capture_protocol import resident_packet
-                    wire=resident_packet(packet,read(cfg['capture']['profile_ref']),dict(group_id=draw['group_id'],
-                        episode_id=draw['group_id']+':e0',node='S1',fold=packet['branch'],attempt_id='cpu-readback',
-                        replicate=0,seed=cfg['capture']['seed'],parents=[],run_id=plan['version'],boot_id=spec['boot_id'],
-                        query_id=packet['sample_id'],split='TRAIN'))
-                    if wire['wire']['seed']!=cfg['capture']['seed']:raise ValueError('wrong seed')
+                    from capture_protocol import resident_draw_packet
+                    wire=resident_draw_packet(packet,read(cfg['capture']['profile_ref']),draw,0,
+                                              cfg['capture']['seed'],plan['version'],spec['boot_id'])
+                    if wire['wire']['seed']!=wire['fresh_capture_identity']['seed']:raise ValueError('wrong seed')
     result['prepared_first_window']=len(plan['draws'])
     if generation.get('closed_first_window'):
         from resident_dataset_commands import recovered_command

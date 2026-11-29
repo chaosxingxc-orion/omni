@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 @contextmanager
-def actor_batch_geometry(adapted, profile):
+def actor_batch_geometry(adapted, profile, *, rollout_leaves=False):
     """Keep rollout geometry at batch-sensitive sites through checkpoint recomputation."""
     from contextlib import ExitStack
     import torch
@@ -30,7 +30,8 @@ def actor_batch_geometry(adapted, profile):
         if kw.get('past_key_values') is not None:
             ids=kw['input_ids']
             if (torch.is_grad_enabled() or ids.shape!=(mask.shape[0],1)
-                    or mask.ndim!=2 or not bool(mask.all())):
+                    or mask.ndim!=2 or not bool(mask[:,-1].all())
+                    or bool((mask[:,:-1] & ~mask[:,1:]).any())):
                 raise ValueError('invalid cached actor projection layout')
             layout=(tuple(ids.shape),[(0,1)]*ids.shape[0])
             return
@@ -75,7 +76,14 @@ def actor_batch_geometry(adapted, profile):
         replace(stack,tower,audio)
         for layer in body.model.layers:
             attn=inner(inner(layer).self_attn)
-            for name in ('q_proj','o_proj'):replace(stack,inner(getattr(attn,name)),projection)
+            for name in ('q_proj','o_proj'):
+                proj=inner(getattr(attn,name))
+                if rollout_leaves:
+                    # Enter the LoRA FSDP wrapper once per forward. Preserve
+                    # the calibrated real-row matmul inside the materialized leaf.
+                    for leaf in (proj.base_layer,proj.lora_A['default'],proj.lora_B['default']):
+                        replace(stack,inner(leaf),projection)
+                else:replace(stack,proj,projection)
         yield
 
 
@@ -302,7 +310,17 @@ def verify_continuation(spec, prior, packet=None):
     for key in ('schema','lineage','training','devices','image'):
         require(old[key]==contract[key],'checkpoint continuation changed '+key)
     if 'lora_arithmetic' in old:
-        require(old['lora_arithmetic']==contract.get('lora_arithmetic'),'restored LoRA arithmetic differs')
+        if old['lora_arithmetic']!=contract.get('lora_arithmetic'):
+            change=spec.get('qualified_b_transition',{})
+            from run_package import read
+            require(change.get('checkpoint')==spec['restore_checkpoint']['sha256'] and
+                    change['from']==old['lora_arithmetic'] and change['to']==contract['lora_arithmetic']
+                    and change['to']['geometry']==dict(change['from']['geometry'],paired_b=True),
+                    'unqualified restored LoRA arithmetic change')
+            evidence=read(change['result_ref'])
+            require(evidence['passed'] and evidence['checkpoint']==change['checkpoint'] and
+                    evidence['kernel']==change['to']['source_sha256'] and evidence['max_abs']<=spec['generation']['same_action_max_abs'],
+                    'updated rollout qualification differs')
     handoff={'bounded_actor_step.py'}
     if 'batch_probe' in spec:
         # New batch schedule and multi-row attention are measured candidates,

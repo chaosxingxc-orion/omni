@@ -47,7 +47,7 @@ def generated_call(packet,prompt_ids,draw,text,policy_version,actor_receipt,pars
 
 
 def generate_recording(worker, adapted, packets, prepared, *, eos_ids, agree_limits, actor_receipt,
-                       policy, parse, annotation, assets, normalize):
+                       policy, parse, annotation, assets, normalize, draws=None):
     """Produce the existing scorer's group directly from the resident actor."""
     from actor_local_rollout import sample_wire_group
     if not packets:
@@ -69,7 +69,8 @@ def generate_recording(worker, adapted, packets, prepared, *, eos_ids, agree_lim
                    for i,p in zip(ids,packets,strict=True))
             or len({(i['run_id'],i['boot_id'],i['query_id'],i['fold']) for i in ids})!=1):
         raise ValueError('recording, fold, policy or replicate identity changed')
-    draws=sample_wire_group(worker,adapted,prepared,packets,eos_ids=eos_ids,agree_limits=agree_limits)
+    if draws is None:
+        draws=sample_wire_group(worker,adapted,prepared,packets,eos_ids=eos_ids,agree_limits=agree_limits)
     prompt=prepared['encoded']['input_ids'][0].tolist()
     episodes=[]
     for p,i,draw in zip(packets,ids,draws,strict=True):

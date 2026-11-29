@@ -65,7 +65,7 @@ def measure(spec,out,rank,world,cfg,sealed):
     a=json.loads(sealed(q['actions']).read_bytes()); w=json.loads(sealed(q['wires']).read_bytes())
     batch=q['actor_batch']; micro=batch['microbatch_per_card']
     check(a['wire_sha256']==spec['files'][q['wires']] and
-          a['policy_version']==w['policy_version']=='initial-sha256:'+q['weights_sha256']
+          a['policy_version']==w['policy_version']==('checkpoint-sha256:' if q.get('policy_kind')=='checkpoint' else 'initial-sha256:')+q['weights_sha256']
           and len(w['rows'])==len(a['rows'])==world*micro*batch['gradient_accumulation_steps'],
           'wrong policy or evaluation geometry')
     stage=Path('/sealed/initial-adapter')

@@ -83,8 +83,18 @@ def observe(hot, sequence, *, with_decode_waves=False):
         add('rollout_closed',[cohort/'GENERATION-INVENTORY.json'])
         rollout=dict(generated_recordings=len(present),planned_recordings=len(generated))
         if with_decode_waves and reservation.is_file():
-            rollout['completed_full_waves'] = decode_waves(
-                generated, reservation, len(owner['objects']), cfg['generation']['episodes_per_recording'])
+            width=cfg['generation'].get('rollout_prompts_per_rank',1)
+            if width==1:
+                rollout['completed_full_waves'] = decode_waves(
+                    generated, reservation, len(owner['objects']), cfg['generation']['episodes_per_recording'])
+            else:
+                # Individual GENERATED timestamps within the same macro describe
+                # serial receipt publication, not separate model decode waves.
+                ranks=len(owner['objects'])
+                local=(len(generated)+ranks-1)//ranks if width=='macro' else width
+                wave_size=ranks*local
+                rollout.update(prompts_per_rank=local,decode_width_mode='active_row_compaction',
+                    scheduled_waves=(len(generated)+wave_size-1)//wave_size)
     add('command',[command_path])
     folder=root/cfg['generation']['runtime']['cohort_dir']
     batch=list(folder.glob('REFERENCE-BATCH-*.json'))

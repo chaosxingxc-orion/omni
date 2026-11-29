@@ -99,6 +99,10 @@ def stage(config):
          official_source_config_ref=sealed('OFFICIAL-SOURCE.json'))
     cfg['configuration_sha256']={n:pin(d/n)['sha256'] for n in ('RESIDENT-TEMPLATE.json','CONSUMER-TEMPLATE.json',report_path.name,'DATASET-INPUTS.json','OFFICIAL-SOURCE.json','slot_stages.py','slot_stage_knowledge.py')}
     cfg.update(name=d.name,hot=str(d/'hot'),boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+    if 'rollout_prompts_per_rank' in c:
+        value=c['rollout_prompts_per_rank']
+        if value!='macro' and (type(value)!=int or value<1):raise ValueError('invalid rollout prompts per rank')
+        g['rollout_prompts_per_rank']=value
     if 'recover_first_window_from' in c:
         prior=Path(c['recover_first_window_from'])
         if prior.resolve()!=prior or prior.parent!=base or prior==d:raise ValueError('invalid recovery source')

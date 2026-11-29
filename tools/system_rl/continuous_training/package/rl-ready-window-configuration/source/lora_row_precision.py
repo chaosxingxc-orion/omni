@@ -3,10 +3,12 @@ from functools import wraps
 
 
 def validate(spec):
+    if 'paired_b' in spec and (spec['paired_b'] is not True or spec.get('algorithm')!='grouped_bf16'):
+        raise ValueError('unsupported LoRA B mode')
     grouped = spec.get('algorithm') == 'grouped_bf16'
     if type(spec.get('adapter_rank',8)) is not int or spec.get('adapter_rank',8)<=0:
         raise ValueError('invalid adapter rank')
-    if set(spec)-{'adapter_rank'} != {'layers','algorithm' if grouped else 'tile_rows','site'} or spec['site'] not in (('o_lora_a','qkv_lora_a','qkvo_lora_a') if grouped else ('o_lora_a',)):
+    if set(spec)-{'adapter_rank','paired_b'} != {'layers','algorithm' if grouped else 'tile_rows','site'} or spec['site'] not in (('o_lora_a','qkv_lora_a','qkvo_lora_a') if grouped else ('o_lora_a',)):
         raise ValueError('unknown LoRA A configuration')
     layers=spec['layers']
     if (not isinstance(layers,list) or not layers or layers!=sorted(set(layers))
@@ -79,10 +81,10 @@ def attach(text,spec):
     return close
 
 
-def grouped_linear(x,w):
+def grouped_linear(x,w,*,b_rank=None):
     import torch
     import torch_npu
-    if (x.ndim<2 or w.ndim!=2 or w.shape[0]<=0 or w.shape[1] not in (2048,4096) or x.shape[-1]!=w.shape[1] or x.dtype!=torch.bfloat16
+    if (x.ndim<2 or w.ndim!=2 or w.shape[0]<=0 or (w.shape[1] not in (2048,4096) if b_rank is None else (w.shape[1]!=b_rank or w.shape[0] not in (512,2048,4096))) or x.shape[-1]!=w.shape[1] or x.dtype!=torch.bfloat16
             or w.dtype!=x.dtype or w.device!=x.device or x.device.type!='npu'):
         raise ValueError(f'unexpected grouped O LoRA A operands: x={x.shape}/{x.dtype}/{x.device}, '
                          f'weight={w.shape}/{w.dtype}/{w.device}')
@@ -122,30 +124,31 @@ def attach_hf(text,spec):
         for i in spec['layers']:
             attn=unwrap(unwrap(text.layers[i]).self_attn)
             for site in sites:
-                leaf=unwrap(unwrap(getattr(attn,site+'_proj')).lora_A['default'])
-                if not isinstance(leaf,torch.nn.Linear) or leaf.bias is not None or leaf.out_features!=spec.get('adapter_rank',8):
-                    raise ValueError('unexpected PEFT O LoRA A leaf')
-                if 'forward' in vars(leaf):stack.callback(setattr,leaf,'forward',leaf.forward)
-                else:stack.callback(delattr,leaf,'forward')
-                def forward(x,n=f'{i}.{site}',leaf=leaf):
-                    weight=leaf.weight
-                    device=x.device.type
-                    autocast=torch.is_autocast_enabled(device)
-                    mode=(str(x.dtype),str(weight.dtype),autocast)
-                    if autocast:
-                        # PEFT casts x to the adapter dtype before native linear
-                        # dispatches under actor autocast. Preserve that boundary.
-                        if (torch.get_autocast_dtype(device)!=torch.bfloat16 or
-                                any(t.dtype not in (torch.float32,torch.bfloat16) for t in (x,weight))):
-                            raise ValueError(f'unsupported O adapter autocast: {mode}, target={torch.get_autocast_dtype(device)}')
-                        with torch.autocast(device_type=device,enabled=False):
-                            y=grouped_linear(x.bfloat16(),weight.bfloat16())
-                    else:
-                        y=grouped_linear(x,weight)
-                    counts[n]+=1
-                    operand_modes[mode]+=1
-                    return y
-                leaf.forward=forward
+                for branch in (('lora_A','lora_B') if spec.get('paired_b') else ('lora_A',)):
+                    leaf=unwrap(getattr(unwrap(getattr(attn,site+'_proj')),branch)['default'])
+                    if not isinstance(leaf,torch.nn.Linear) or leaf.bias is not None or (leaf.out_features if branch=='lora_A' else leaf.in_features)!=spec.get('adapter_rank',8):
+                        raise ValueError('unexpected PEFT O LoRA A leaf')
+                    if 'forward' in vars(leaf):stack.callback(setattr,leaf,'forward',leaf.forward)
+                    else:stack.callback(delattr,leaf,'forward')
+                    def forward(x,n=f'{i}.{site}',leaf=leaf,b_rank=(spec.get('adapter_rank',8) if branch=='lora_B' else None)):
+                        weight=leaf.weight
+                        device=x.device.type
+                        autocast=torch.is_autocast_enabled(device)
+                        mode=(str(x.dtype),str(weight.dtype),autocast)
+                        if autocast:
+                            # PEFT casts x to the adapter dtype before native linear
+                            # dispatches under actor autocast. Preserve that boundary.
+                            if (torch.get_autocast_dtype(device)!=torch.bfloat16 or
+                                    any(t.dtype not in (torch.float32,torch.bfloat16) for t in (x,weight))):
+                                raise ValueError(f'unsupported O adapter autocast: {mode}, target={torch.get_autocast_dtype(device)}')
+                            with torch.autocast(device_type=device,enabled=False):
+                                y=grouped_linear(x.bfloat16(),weight.bfloat16(),b_rank=b_rank)
+                        else:
+                            y=grouped_linear(x,weight,b_rank=b_rank)
+                        counts[n]+=1
+                        operand_modes[mode]+=1
+                        return y
+                    leaf.forward=forward
     except BaseException:
         stack.close()
         raise

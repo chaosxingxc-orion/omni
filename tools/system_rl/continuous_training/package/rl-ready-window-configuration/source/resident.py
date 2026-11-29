@@ -364,7 +364,17 @@ def serve_formal(worker,adapted,initial,hot,rank,world,sealed,execute):
     if 'initial_actor' in initial:
         from actor_start import open_start
         last_ref,prior=collectively(lambda:open_start(worker,initial))
-    else:last_ref,prior=restore_continuation(worker,initial)
+    else:
+        boot_spec=initial
+        if initial['generation'].get('rollout_backend')=='resident_hf':
+            original=pin(Path(initial['restore_checkpoint']['directory'])/'COMMITTED.json')
+            require(original['sha256']==initial['restore_checkpoint']['sha256'],'restore manifest mismatch')
+            boot_spec=dict(initial,files=dict(initial['files'],finalized_generation=read(original)['contract']['accepted_fields_sha256']))
+        last_ref,prior=restore_continuation(worker,boot_spec)
+        if initial['generation'].get('rollout_backend')=='resident_hf':
+            canonical=pin(Path(initial['restore_checkpoint']['directory'])/'COMMITTED.json')
+            require(canonical['sha256']==last_ref['sha256'],'visible policy checkpoint differs from restored weights')
+            last_ref=canonical
     collectively(lambda:write(exchange/'READY.json',dict(owner_ref=pin(exchange/'OWNER.json'),
         run_id=cfg['run_id'],source_boot=boot,checkpoint_sha256=last_ref['sha256'])) if rank==0 else None)
     last_closed=pin(exchange/'READY.json')
@@ -422,7 +432,7 @@ def serve_formal(worker,adapted,initial,hot,rank,world,sealed,execute):
             version=(prior['version'] if prior.get('kind')=='branch_initial' else
                      'checkpoint-sha256:'+prior['ranks'][0]['files']['lora_adapter/adapter_model.safetensors'])
             policy_scope=live_policy(dict(version=version,step=prior['step'],checkpoint_ref=last_ref,
-                                          model=initial['generation']['model']['name']))
+                                          model=initial['generation']['model']['name'],node=initial['generation'].get('target_node','S1')))
         with policy_scope:
             result_ref=execute(worker,adapted,current,root,rank,world,sealed,live=(last_ref,prior))
         agree(result_ref)

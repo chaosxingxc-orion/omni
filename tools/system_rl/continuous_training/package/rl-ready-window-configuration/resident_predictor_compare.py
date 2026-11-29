@@ -52,6 +52,29 @@ def compare(worker,adapted,items,cache,observations,wires,cfg,root,rank):
                     if li in wanted:
                         for proj in ('q_proj','k_proj','v_proj','o_proj'):
                             hook(getattr(m,proj),f'layer.{li:02d}.'+proj)
+                            # Nested projection sees either a full batch or
+                            # one trimmed row; select the same predictor token
+                            # from the actual A, B and base operands/results.
+                            site=unwrap(getattr(m,proj))
+                            for part,leaf in [('base',site.base_layer),('A',site.lora_A['default']),('B',site.lora_B['default'])]:
+                                def trace_leaf(leaf,tag):
+                                    counter=[-1,0]
+                                    def record(mod,args,value):
+                                        if not state.get('capture'):return
+                                        if counter[0]!=state['step']:counter[:]=[state['step'],0]
+                                        count=counter[1];counter[1]+=1
+                                        n,length=state['shape'];row=state['row'];col=state['column']
+                                        source=args[0]
+                                        if source.ndim!=3:return
+                                        if source.shape[:2]==(n,length):r,c=row,col
+                                        elif source.shape[0]==1 and count==row:
+                                            r=0;c=(len(obs['prompt'])-1+t if mode=='full' else col)
+                                        else:return
+                                        if not 0<=c<source.shape[1]:return
+                                        records[mode][tag+'.input']=source[r,c].detach().clone()
+                                        records[mode][tag+'.output']=value[r,c].detach().clone()
+                                    s.callback(unwrap(leaf).register_forward_hook(record).remove)
+                                trace_leaf(leaf,f'layer.{li:02d}.{proj}.{part}')
                 def probe_rows(original):
                     def wrapped(q,k,v,kw,use):
                         if not state.get('capture') or current[0] not in wanted:
@@ -86,7 +109,11 @@ def compare(worker,adapted,items,cache,observations,wires,cfg,root,rank):
         out=sample_group(worker,adapted,prep,seeds=[x['wire']['seed'] for x in group],max_tokens=group[0]['wire']['max_tokens'],
                          eos_ids=text_eos_ids(model,worker.tokenizer),temperature=1.)
         captured=out[j-start]
-        if captured['token_ids']!=obs['tokens'] or captured['behavior_logprobs']!=obs['log_probs']:raise ValueError('diagnostic decode differs from recorded action')
+        if captured['token_ids']!=obs['tokens'] or captured['behavior_logprobs']!=obs['log_probs']:
+            commit(root/'REPLAY-DIFFERENCE.json',dict(tokens_match=captured['token_ids']==obs['tokens'],
+                scores_match=captured['behavior_logprobs']==obs['log_probs'],
+                common_prefix=next((i for i,(a,b) in enumerate(zip(captured['token_ids'],obs['tokens'])) if a!=b),min(len(captured['token_ids']),len(obs['tokens'])))))
+            raise ValueError('diagnostic decode differs from recorded action')
         mode='full';values=compact_scores(worker.actor,collate(items,worker.tokenizer.pad_token_id))
         measured=float(values[j,t].item())
     a,b=records['decode'],records['full'];required={'input_ids','position_ids','lm_head','final_norm'}|{f'layer.{i:02d}.{name}' for i in range(len(text.layers)) for name in ('input_norm','attention','post_norm','mlp','output')}
