@@ -6,6 +6,8 @@ from reward_kernel import check
 class StreamCursor:
     def __init__(self,flow,settings,*,tail,clock=None):
         self.flow=flow
+        if 'settings_digest' in flow.g:
+            check(identity(settings)==flow.g['settings_digest'],'producer and consumer package settings differ')
         self.release=settings['packaging']['packages_per_policy_release']
         self.every=settings['consume']['recovery_checkpoint_every_packages']
         self.size=len(flow.g['slots'])

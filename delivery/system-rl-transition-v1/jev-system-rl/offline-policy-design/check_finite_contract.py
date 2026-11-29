@@ -2,6 +2,7 @@
 import hashlib,json,tempfile
 from pathlib import Path
 from finite_groups import pack_groups,identity
+from compile_fresh_generation import check_capacity_slots
 from finite_owner import verify_owner,claim
 from reward_kernel import check
 
@@ -57,6 +58,13 @@ def run():
     except ValueError:fragmented=True
     else:raise AssertionError('aggregate capacity hid unsplittable whole groups')
     assert len({identity(placement)})==1
+    package=[dict(group=str(i)) for i in range(128)]
+    reserved={s['group']:{'replicates':4} for s in package}
+    eight_card_geometry=dict(world=8,micro=8,accumulation=2)
+    check_capacity_slots([package[i:i+32] for i in range(0,len(package),32)],reserved,eight_card_geometry)
+    try:check_capacity_slots([package],reserved,eight_card_geometry)
+    except ValueError:pass
+    else:raise AssertionError('oversized recording package relied on identical rollout actions')
     with tempfile.TemporaryDirectory() as temp:
         root=Path(temp);(root/'owner-case').mkdir();handoff=owner_case(root/'owner-case')
         guard=root/'claim.guard';guard.touch();generation=dict(run='r',stream='P',generation=0)
@@ -69,7 +77,7 @@ def run():
             with guard.open('rb') as held:claim(spec,second,held,'b'*64)
         except (ValueError,AssertionError):second_owner_rejected=True
         else:raise AssertionError('same generation claimed by a second consumer')
-    return dict(pack_groups=4,over_capacity_rejected=2,fragmented_capacity_rejected=fragmented,
+    return dict(pack_groups=4,over_capacity_rejected=3,fragmented_capacity_rejected=fragmented,
                 unique_initial_claim=second_owner_rejected,owner_handoff=handoff)
 
 if __name__=='__main__':

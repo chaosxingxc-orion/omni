@@ -69,6 +69,39 @@ def current_boot():
     return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 
 
+def install_object(source,target,row,h,*,room,digest,syncdir):
+    """A failed space or integrity check preserves the source and publishes nothing."""
+    size=row['bytes']
+    require(source.stat().st_size==size,'archive source object size changed')
+    if target.exists():
+        require(target.stat().st_size==size and digest(target)==h,'permanent object collision; preserve source')
+        return False
+    pending=target.with_name(h+'.incoming-'+uuid.uuid4().hex)
+    created=False
+    try:
+        room(target.parent,size)
+        with source.open('rb') as stream,pending.open('xb') as output:
+            created=True
+            count=0
+            while chunk:=stream.read(8<<20):
+                count+=len(chunk)
+                require(count<=size,'archive source grew during transfer')
+                output.write(chunk)
+            output.flush();os.fsync(output.fileno())
+        require(count==size and digest(pending)==h,'archive object transfer/readback drift')
+        room(target.parent,0)
+        # Both names refer to the already verified and synced inode on success.
+        try:os.link(pending,target)
+        except FileExistsError:
+            require(target.stat().st_size==size and digest(target)==h,'permanent concurrent object collision')
+            return False
+        return True
+    finally:
+        if created:
+            pending.unlink()
+            syncdir(target.parent)
+
+
 def archive_transport(config,directory,plan):
     """Original accepted independent client, one permanent full object per hash.
 
@@ -148,25 +181,9 @@ def archive_transport(config,directory,plan):
         # diagnostic/finalize and A1/A2/B2 graph. Full content is verified again.
         for h,row in sorted(manifest['objects'].items()):
             source=by_hash[h];target=object_path(objects,h)
-            require(source.stat().st_size==row['bytes'] and digest(source)==h,'archive source object changed')
-            if target.exists():
-                require(target.stat().st_size==row['bytes'] and digest(target)==h,'permanent object collision; preserve source')
-                reused+=row['bytes'];continue
-            pending=target.with_name(h+'.incoming-'+uuid.uuid4().hex)
-            n=0
-            with source.open('rb') as stream,pending.open('xb') as output:
-                for chunk in iter(lambda:stream.read(1024*1024),b''):
-                    room(objects,row['bytes']-n)
-                    require(stat.f_favail>=.05*stat.f_files,'permanent archive inode reserve insufficient')
-                    output.write(chunk);n+=len(chunk)
-                output.flush();os.fsync(output.fileno())
-            require(n==row['bytes'] and digest(pending)==h,'archive object transfer/readback drift')
-            # Atomic no-replace publication handles concurrent graph workers.
-            try:os.link(pending,target)
-            except FileExistsError:require(digest(target)==h,'permanent concurrent object collision')
-            pending.unlink();p['syncdir'](target.parent)
-            with target.open('rb') as f:os.fsync(f.fileno())
-            require(digest(target)==h,'archive object final readback drift');copied+=n
+            if install_object(source,target,row,h,room=room,digest=digest,syncdir=p['syncdir']):
+                copied+=row['bytes']
+            else:reused+=row['bytes']
         graph=dict(manifest)
         graph['objects']={h:dict(row,member=None) for h,row in manifest['objects'].items()}
         graph_path=dest/'CLOSED-MANIFEST.json';encoded=p['encode'](graph)

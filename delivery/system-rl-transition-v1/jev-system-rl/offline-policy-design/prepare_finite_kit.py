@@ -16,8 +16,10 @@ LAUNCH = HERE.parent / 'rl-ready-window-configuration'
 
 def prepare(experiment, site):
     from multimodal_jev.local_config import load_config
+    from package_roles import pinned
     cfg, provenance = load_config(experiment, site)
     experiment_snapshot=cfg
+    producer=None
     if cfg['schema']=='finite-experiment-v1':
         producer=cfg['producer_plan'];cfg=dict(cfg['consumer'])
         check(cfg['source']==producer['output_root'],'consumer refers to a different registered plan')
@@ -70,9 +72,12 @@ def prepare(experiment, site):
             put(flow.index(temp/'local-package','sealed',0),m)
         else:
             stage.update(purpose='fresh_generation',archive_root=cfg['archive_root'],tail=cfg['tail'])
-        docs = {k:read((Path(experiment).resolve().parent/v).resolve()) for k,v in cfg['documents'].items()}
+        docs = ({k:pinned(producer[k+'_ref']) for k in ('objective','profile','settings')} if producer else
+                {k:read((Path(experiment).resolve().parent/v).resolve()) for k,v in cfg['documents'].items()})
         check(set(docs)=={'objective','profile','settings'} and identity([docs['objective'],docs['profile']]) == generation['contract'],
               'documents differ from the producer contract')
+        if not historical and 'settings_digest' in generation:
+            check(identity(docs['settings'])==generation['settings_digest'],'producer and consumer package settings differ')
         phase = cfg['curriculum_phase']
         check(phase['id']==stage['phase'] and set(phase['nodes'])==set(generation['nodes'])==set(phase['node_loss_weights']),
               'wrong training phase')
