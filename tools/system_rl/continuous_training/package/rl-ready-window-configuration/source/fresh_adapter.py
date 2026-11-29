@@ -44,6 +44,11 @@ def policy(module, *, allow_candidate_parity=False):
     module.validate_scope=input_scope
     original=module.validate
     def validate(spec,learning,state,fixture=False):
+        if spec.get('rollout_backend')=='resident_hf':
+            from resident_policy_binding import validate as validate_live
+            from policy_identity import digest
+            if fixture:raise ValueError('fixture cannot authorize a resident actor')
+            return validate_live(spec,learning,state,read,digest)
         current=read(spec['current_ref'])
         if current['kind']=='branch_initial':
             from bounded_tp4 import validate_routes
@@ -125,7 +130,7 @@ def policy(module, *, allow_candidate_parity=False):
 
 
 @contextlib.contextmanager
-def scope():
+def scope(*, cohort_source=None):
     """Isolate generic original imports, record exact resolved sources."""
     names=('cohort_io','policy','cohort','consumer','execution','native_update','task_runtime',
            'runtime','common','forward','validate_npu','training_state','sync_runtime','clock','deps','labels','targets','facts','protocol')
@@ -156,13 +161,17 @@ def scope():
         io.load=scoped_load
         if overlays[consumer_path]:
             scoped_load(consumer_path,'consumer')
-        cohort=load(ROOT/'fresh-cohort-successor/cohort.py','cohort')
+        cohort=load(cohort_source or ROOT/'fresh-cohort-successor/cohort.py','cohort')
         def clock_for(config):
             from dependencies import upstream
             task=upstream()
             from scorer_extension import install
             install(task)
-            return task.create_clock(read(config['learning_config_ref']),read(config['clock_state_ref']),consumer_config=read(config['consumer_config_ref']))
+            create=task.create_clock
+            if cohort_source and overlays[consumer_path]:
+                create=types.FunctionType(create.__code__,dict(create.__globals__,consumer=scoped_load(consumer_path,'consumer')),
+                                          create.__name__,create.__defaults__,create.__closure__)
+            return create(read(config['learning_config_ref']),read(config['clock_state_ref']),consumer_config=read(config['consumer_config_ref']))
         cohort.clock_for=clock_for
         original_draw=cohort.draw
         def draw(config,root,**kwargs):

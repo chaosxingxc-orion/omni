@@ -54,6 +54,28 @@ def main(spec, inputs_root, out):
         require(int(witness) == world*(world+1)//2, 'first HCCL collective mismatch')
         commit(out/f'rank-{rank}'/'COLLECTIVE-READY.json',
                dict(world_size=world, uid=uid.pw_uid, collective_sum=int(witness)))
+        if 'actor_local_alignment' in spec:
+            from resident import collectively
+            from lora_row_precision import attach_hf
+            sealed('actor_local_rollout.py')
+            sealed('actor_local_alignment.py')
+            from actor_local_alignment import measure
+            q=spec['actor_local_alignment']; folder=inputs_root/'initial-adapter'
+            def validate_adapter():
+                if rank==0:
+                    for name,expected in q['adapter_files'].items():
+                        with (folder/name).open('rb') as f:
+                            require(hashlib.file_digest(f,'sha256').hexdigest()==expected,'initial LoRA differs')
+            collectively(validate_adapter)
+            worker,adapted,_=construct(dict(cfg,expanded_publication=str(folder)),out)
+            closer=attach_hf(adapted.get_base_model().model,spec['lora_row_geometry'])
+            try:return measure(worker,adapted,spec,out,rank,world,sealed)
+            finally:
+                closer(check_coverage=False)
+        if 'observed_action_eval' in spec:
+            sealed('observed_action_eval.py')
+            from observed_action_eval import measure
+            return measure(spec,out,rank,world,cfg,sealed)
         if 'profile_batch_check' in spec:
             sealed('qualify_profile_batch.py')
             from qualify_profile_batch import measure
@@ -100,8 +122,13 @@ def main(spec, inputs_root, out):
                     try:
                         return serve_formal(worker,adapted,spec,out,rank,world,sealed,finalize_and_run)
                     finally:
-                        try:close_lora(check_coverage=False)
-                        finally:worker.close_actor_arithmetic()
+                        pending_error=sys.exc_info()[1]
+                        try:
+                            try:close_lora(check_coverage=False)
+                            finally:worker.close_actor_arithmetic()
+                        except Exception as cleanup:
+                            if pending_error is None:raise
+                            pending_error.add_note('actor cleanup: '+repr(cleanup))
                 if 'lora_row_geometry' in spec:
                     sealed('lora_row_precision.py')
                     from lora_row_precision import attach_hf

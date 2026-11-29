@@ -310,6 +310,11 @@ def formal_window(initial, command, last_ref, prior, zero_refs):
             and inventory['files']['INPUT.json']==capture['input_ref'],'mixed generation and scorer intent')
     gen=dict(initial['generation'],generation_inventory_ref=command['generation_inventory_ref'],
              pending_capture_ref=command['pending_capture_ref'])
+    # The boot configuration predates sampling. Bind this window's verified
+    # inventory before either branch constructs its checkpoint contract.
+    if gen.get('rollout_backend')=='resident_hf':
+        require(initial['accepted_fields']=='finalized_generation','unexpected local actor input type')
+        initial=dict(initial,files=dict(initial['files'],finalized_generation=command['generation_inventory_ref']['sha256']))
     if prior.get('kind')=='branch_initial':
         require(last_ref==initial['initial_actor']['branch_ref'],'wrong initialization for resident window')
         spec=dict(initial,generation=gen,continuation=dict(initial['continuation'],prior_step=0,zero_result_refs=zero_refs))
@@ -365,14 +370,23 @@ def serve_formal(worker,adapted,initial,hot,rank,world,sealed,execute):
     last_closed=pin(exchange/'READY.json')
     last=time.monotonic();seen=set()
     zero_refs=list(initial['continuation'].get('zero_result_refs',[]))
+    local=initial['generation'].get('rollout_backend')=='resident_hf'
+    policy_ref=initial['generation'].get('initial_policy_ref')
     for seq in range(cfg['max_commands']):
-        if seq:
+        if local:
+            sealed('resident_dataset_commands.py')
+            from resident_dataset_commands import next_window,recovered_command
+            replay=seq==0 and 'closed_first_window' in initial['generation']
+            cmd=collectively(lambda:(recovered_command(initial,seq,last_closed,last_ref,prior) if replay else
+                next_window(initial,hot,seq,last_closed,last_ref,prior,policy_ref,zero_refs)) if rank==0 else None)
+            shared=[cmd];dist.broadcast_object_list(shared,src=0);command=shared[0]
+        elif seq:
             command=receive_command(exchange,seq,dict(deadline_epoch=cfg['deadline_epoch'],
                 storage_budget_bytes=initial['storage_budget_bytes']),cfg,hot,last,rank)
         else:
             command=dict(action='update',run_id=cfg['run_id'],sequence=0,previous_close_sha256=last_closed['sha256'],
                 checkpoint_sha256=last_ref['sha256'],**{k:initial['generation'][k] for k in
-                        ('generation_inventory_ref','pending_capture_ref')})
+                        (('pending_capture_ref',) if local else ('generation_inventory_ref','pending_capture_ref'))})
         root=exchange/'results'/f'{seq:06d}'
         def admit():
             require(command['run_id']==cfg['run_id'] and type(command['sequence']) is int and command['sequence']==seq
@@ -387,13 +401,30 @@ def serve_formal(worker,adapted,initial,hot,rank,world,sealed,execute):
                 run_id=cfg['run_id'],sequence=seq)) if rank==0 else None)
             return
         require(seq<cfg['max_commands']-1,'reserve final resident command for end')
+        if local and not replay:
+            require(set(command)=={'action','run_id','sequence','previous_close_sha256','checkpoint_sha256',
+                                  'pending_capture_ref'} and command['action']=='update','invalid resident sampling command')
+            sealed('resident_s1_window.py')
+            from resident_s1_window import produce
+            inventory=produce(worker,adapted,initial,command,hot,rank,world,(last_ref,prior),sealed)
+            command=dict(command,generation_inventory_ref=inventory)
         current=collectively(lambda:formal_window(initial,command,last_ref,prior,zero_refs))
         gen=current['generation']['generation_inventory_ref']
         require(gen['sha256'] not in seen,'duplicate resident generation')
         seen.add(gen['sha256']);agree(current)
         collectively(lambda:write(root/'COMMAND-INTENT.json',dict(owner_ref=pin(exchange/'OWNER.json'),
             command=command,predecessor=last_ref)) if rank==0 else None)
-        result_ref=execute(worker,adapted,current,root,rank,world,sealed,live=(last_ref,prior))
+        from contextlib import nullcontext
+        policy_scope=nullcontext()
+        if local:
+            sealed('resident_policy_binding.py')
+            from resident_policy_binding import live_policy
+            version=(prior['version'] if prior.get('kind')=='branch_initial' else
+                     'checkpoint-sha256:'+prior['ranks'][0]['files']['lora_adapter/adapter_model.safetensors'])
+            policy_scope=live_policy(dict(version=version,step=prior['step'],checkpoint_ref=last_ref,
+                                          model=initial['generation']['model']['name']))
+        with policy_scope:
+            result_ref=execute(worker,adapted,current,root,rank,world,sealed,live=(last_ref,prior))
         agree(result_ref)
         def bind_rank():
             require(objects==identity(),'resident optimizer, model or scheduler was replaced during update')
@@ -406,6 +437,7 @@ def serve_formal(worker,adapted,initial,hot,rank,world,sealed,execute):
         updated=last_ref['sha256']!=result_ref['sha256']
         if updated:
             last_ref=result_ref;prior=read(result_ref);zero_refs=[]
+            if local:policy_ref=read(read(last_closed)['result_ref'])['policy_ref']
         else:
             zero_refs=[*zero_refs,read(last_closed)['result_ref']]
         last=time.monotonic()

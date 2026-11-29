@@ -27,6 +27,13 @@ def actor_batch_geometry(adapted, profile):
         if mask.shape[0]==1:
             layout=None
             return
+        if kw.get('past_key_values') is not None:
+            ids=kw['input_ids']
+            if (torch.is_grad_enabled() or ids.shape!=(mask.shape[0],1)
+                    or mask.ndim!=2 or not bool(mask.all())):
+                raise ValueError('invalid cached actor projection layout')
+            layout=(tuple(ids.shape),[(0,1)]*ids.shape[0])
+            return
         n=mask.shape[1]
         if mask.ndim!=2 or not mask.any(-1).all():
             raise ValueError('invalid actor attention layout')
@@ -67,7 +74,25 @@ def actor_batch_geometry(adapted, profile):
         yield
 
 
-def compact_scores(actor,inputs):
+@contextmanager
+def predictor_projection(head, batch_size, action_width):
+    """Retain the original t-1 selector, including its unused trailing position."""
+    calls=0
+    def select(_module,args):
+        nonlocal calls
+        hidden,=args
+        if calls or hidden.ndim!=3 or hidden.shape[0]!=batch_size or not 0<action_width<hidden.shape[1]:
+            raise ValueError('unexpected vocabulary projection geometry')
+        calls+=1
+        return (hidden[:, -(action_width+1):].contiguous(),)
+    handle=head.register_forward_pre_hook(select)
+    try:
+        yield
+        if calls!=1:raise ValueError('actor did not consume configured vocabulary projection')
+    finally:handle.remove()
+
+
+def compact_scores(actor,inputs,*,head=None):
     import torch
     from forward import forward
     from dependencies import require
@@ -82,11 +107,48 @@ def compact_scores(actor,inputs):
     one=dict(inputs)
     for key in ('input_ids','attention_mask','position_ids'):one[key]=inputs[key][...,keep]
     for key in ('responses','response_mask'):one[key]=inputs[key][...,:length]
-    scores=forward(actor,one,temperature=1.,feature_dtype=torch.bfloat16)[1]
+    from contextlib import nullcontext
+    with predictor_projection(head,mask.shape[0],length) if head is not None else nullcontext():
+        scores=forward(actor,one,temperature=1.,feature_dtype=torch.bfloat16)[1]
     return torch.nn.functional.pad(scores,(0,width-length))
 
 
-def prepare(spec,sealed,world,packet=None):
+def validate_auxiliary(snapshot, spec):
+    coefficients={term for term,value in snapshot['auxiliary_coefficients'].items() if value}
+    if not coefficients:
+        return False
+    if (coefficients!={'S1_presence'} or snapshot['target_nodes']!=['S1']
+            or not spec.get('formal_sampled') or not spec.get('continuous_actor')
+            or not spec.get('actor_batch') or spec['generation']['runtime'].get('first_wave_forward')):
+        raise ValueError('configured auxiliary objective is unsupported by actor batch geometry')
+    return True
+
+
+def batch_presence_scores(worker, adapted, inputs, texts, *, head=None):
+    """Reuse the original teacher builder and execute one masked S1 NLL batch."""
+    import torch
+    from dependencies import ROOT, load, require
+    module=load(ROOT/'task-loss-integration/targets.py','dp8_presence_targets')
+    tokenizer=worker.tokenizer
+    def rope(**kwargs):
+        pos,delta=adapted.get_base_model().get_rope_index(**kwargs)
+        require(bool(torch.isfinite(pos).all()) and bool((pos==pos.long()).all()),'nonintegral actual teacher RoPE')
+        return pos.long(),delta
+    builder=module.TeacherTargetBuilder(tokenizer,rope,eos_token_id=tokenizer.eos_token_id,feature_dtype=torch.bfloat16)
+    rows=[builder(inputs,i,text,worker.actor) for i,text in enumerate(texts)]
+    width=max(row['responses'].shape[-1] for row in rows)
+    packed={}
+    for key in ('input_ids','attention_mask','position_ids','responses','response_mask'):
+        pad=tokenizer.pad_token_id if key in ('input_ids','responses') else 0
+        packed[key]=torch.cat([torch.nn.functional.pad(row[key],(0,width-row['responses'].shape[-1]),value=pad)
+                              for row in rows])
+    packed['multi_modal_inputs']=[row['multi_modal_inputs'][0] for row in rows]
+    scores=compact_scores(worker.actor,packed,head=head)
+    mask=packed['response_mask'].bool()
+    return scores.masked_fill(~mask,0).sum(-1)/mask.sum(-1)
+
+
+def prepare(spec,sealed,world,packet=None, *, consumer_module=None):
     import torch
     import torch.distributed as dist
     import numpy as np
@@ -127,17 +189,25 @@ def prepare(spec,sealed,world,packet=None):
     base=task.bridge.PreparedBatch(fields,report,VerlKernel(kernel,core_sha256=runtime['core_sha256'],clip_ratio=packet['clip']))
     online={tuple(item['identity'][n] for n in ('group_id','episode_id','call_id','node')):item['online_input'] for item in packet['online']}
     plan=task.prepare(base,packet['sidecar'],online)
-    require(not any(plan.coefficients.values()),'bounded policy-only step requires zero auxiliary coefficients')
+    validate_auxiliary(plan.snapshot,spec)
     clock=None
     if spec['training'].get('checkpoint_storage_mode')=='lora_training_state':
         import copy
         from scorer_extension import install
         install(task)
         consumer=copy.deepcopy(packet['consumer'])
-        for name,ref in consumer['source_pins'].items():
-            folder='system-objective-cpu' if name in ('objective.py','runtime.py') else 'unified-learning'
-            ref['path']=str(ROOT/folder/name)  # Same digest, sealed container namespace.
-        clock=task.create_clock(packet['learning'],packet['clock'],consumer_config=consumer)
+        if consumer_module is None:
+            for name,ref in consumer['source_pins'].items():
+                folder='system-objective-cpu' if name in ('objective.py','runtime.py') else 'unified-learning'
+                ref['path']=str(ROOT/folder/name)  # Same digest, sealed container namespace.
+            clock=task.create_clock(packet['learning'],packet['clock'],consumer_config=consumer)
+        else:
+            # The Clock uses the same authenticated sources as publication.
+            import types
+            fn=task.create_clock
+            create=types.FunctionType(fn.__code__,dict(fn.__globals__,consumer=consumer_module),
+                                      fn.__name__,fn.__defaults__,fn.__closure__)
+            clock=create(packet['learning'],packet['clock'],consumer_config=consumer)
         require(all(clock.reserve(g)==base.snapshot for g in packet['selected_groups']),'Clock snapshot differs')
     return packet,fields,plan,runtime,clock
 
@@ -401,7 +471,24 @@ def capture_preflight(spec,out):
             with sources(captured) as (bound,_):
                 for row in selected['draws']:
                     annotation(row,bound)
-    return dict(groups=len(selected['draws']), inventory_files=len(inventory['files']))
+            result = dict(groups=len(selected['draws']), inventory_files=len(inventory['files']))
+            if spec.get('formal_sampled'):
+                from cohort_io import load as load_scoped
+                module = load_scoped(ROOT/'fresh-cohort-successor/consumer.py','consumer')
+                if spec['capture_mounts'].get('consumer_source_members'):
+                    require(getattr(module,'_capture_source',None)==runtime['consumer_wrapper'],
+                            'consumer did not load from the capture release')
+                    with module.unified(consumer):
+                        pass
+                for group in read(directory/'RESERVED-CLOCK.json')['groups'].values():
+                    if not group['consumed']:
+                        validate_auxiliary(group['snapshot'],spec)
+                adapter=module.legacy
+                origins=adapter.recording_map(consumer,adapter.Session())
+                require(all(row['record']['recording_ref_id'] in origins for row in selected['draws']),
+                        'selected TRAIN recording missing from consumer map')
+                result['recording_origins']=len(origins)
+            return result
 
 
 def finalize_and_run(worker,adapted,spec,out,rank,world,sealed,*,live=None):
@@ -462,7 +549,16 @@ def finalize_and_run(worker,adapted,spec,out,rank,world,sealed,*,live=None):
                   accepted_fields='finalized_generation',files=dict(spec['files']))
         spec['files']['finalized_generation']=pin(config['generation_inventory_ref'])['sha256']
         verify_continuation(spec,prior,packet)
-        batch=prepare(spec,sealed,world,packet)
+        if spec['capture_mounts'].get('consumer_source_members'):
+            with generation_sources(spec):
+                from fresh_adapter import scope
+                with scope():
+                    from cohort_io import load as load_scoped
+                    from dependencies import ROOT
+                    consumer_module=load_scoped(ROOT/'fresh-cohort-successor/consumer.py','consumer')
+                    batch=prepare(spec,sealed,world,packet,consumer_module=consumer_module)
+        else:
+            batch=prepare(spec,sealed,world,packet)
         commit(out/f'rank-{rank}/ACCEPTED-COHORT.json',dict(
             checkpoint=ref,dataset=packet['dataset'],group_ids=packet['selected_groups'],
             episodes=packet['report']['global_episode_denominator'],action_tokens=packet['report']['action_tokens'],
@@ -470,10 +566,17 @@ def finalize_and_run(worker,adapted,spec,out,rank,world,sealed,*,live=None):
         dist.barrier()
         if early is not None:early.bind(packet,batch[1],batch[2])
         if not opened:open_geometry()
-        return run(worker,spec,out,rank,world,batch,restored=(ref,prior),early=early)
+        mode=config['runtime'].get('actor_vocab_projection','full')
+        require(mode in ('full','predictor_suffix_v1'),'unsupported vocabulary projection')
+        head=None if mode=='full' else adapted.get_base_model().lm_head
+        if head is not None:
+            require(early is None,'suffix projection with first wave is unqualified')
+            require(not any(p.requires_grad for p in head.parameters()),'candidate requires frozen vocabulary weights')
+        aux=(lambda inputs,texts:batch_presence_scores(worker,adapted,inputs,texts,head=head)) if validate_auxiliary(batch[2].snapshot,spec) else None
+        return run(worker,spec,out,rank,world,batch,restored=(ref,prior),early=early,batch_nll=aux,head=head)
 
 
-def run(worker,spec,out,rank,world,batch,*,restored=None,early=None):
+def run(worker,spec,out,rank,world,batch,*,restored=None,early=None,batch_nll=None,head=None):
     from dependencies import require
     from storage import commit,check_running
     from events import run_existing_actor
@@ -514,17 +617,26 @@ def run(worker,spec,out,rank,world,batch,*,restored=None,early=None):
         event=torch.npu.Event(enable_timing=True)
         event.record()
         marks.append((name,time.monotonic_ns(),event))
+    def timed_score(label,fn,*args):
+        if not timing_mode:return fn(*args)
+        import torch
+        mark(label+'_start')
+        scores=fn(*args)
+        mark(label+'_enqueued')
+        def backward_started(grad):
+            mark('scores_backward_start' if label=='forward' else label+'_backward_start')
+            torch.autograd.Variable._execution_engine.queue_callback(lambda:mark('backward_enqueued' if label=='forward' else label+'_backward_enqueued'))
+            return grad
+        scores.register_hook(backward_started)
+        return scores
+    if timing_mode and batch_nll is not None:
+        original_nll=batch_nll
+        def batch_nll(inputs,targets):
+            return timed_score('aux_nll',original_nll,inputs,targets)
     def evaluate(inputs):
-        if timing_mode:mark('forward_start')
-        scores=early.consume(inputs) if early is not None and early.scores is not None else compact_scores(worker.actor,inputs)
-        if timing_mode:
-            import torch
-            mark('forward_enqueued')
-            def backward_started(grad):
-                mark('scores_backward_start')
-                torch.autograd.Variable._execution_engine.queue_callback(lambda:mark('backward_enqueued'))
-                return grad
-            scores.register_hook(backward_started)
+        def policy_scores(batch):
+            return early.consume(batch) if early is not None and early.scores is not None else (compact_scores(worker.actor,batch) if head is None else compact_scores(worker.actor,batch,head=head))
+        scores=timed_score('forward',policy_scores,inputs)
         if continuous:return scores
         mask=inputs['response_mask'].bool()
         identities=list(fields['non_tensors']['record_identity'])
@@ -572,6 +684,7 @@ def run(worker,spec,out,rank,world,batch,*,restored=None,early=None):
         result=run_existing_actor(worker.actor,fields,plan,None,evaluate,actor_sha256=runtime['actor_sha256'],
             world=world,rank=rank,before_step=before_step,forward_api=runtime['forward_api'],
             lora_dropout=spec['training'].get('lora_dropout',0.),
+            **({'batch_nll':batch_nll} if batch_nll is not None else {}),
             **({'micro_batch':spec['actor_batch']['microbatch_per_card'],
                 'accumulation':spec['actor_batch'].get('gradient_accumulation_steps',1)} if 'actor_batch' in spec else {}))
         if timing_mode:mark('native_result')
@@ -601,7 +714,9 @@ def run(worker,spec,out,rank,world,batch,*,restored=None,early=None):
         return ref if continuous else None
     require(result.get('native_optimizer_step') is True,'real optimizer did not update')
     if spec.get('trace_update'):capture(worker.actor,'after')
+    if timing_mode:mark('master_audit_start')
     audit=worker.audit_master_optimizer(step)
+    if timing_mode:mark('master_audit_end')
     worker.actor_lr_scheduler.step()
     if timing_mode:
         mark('audit_scheduler_end')

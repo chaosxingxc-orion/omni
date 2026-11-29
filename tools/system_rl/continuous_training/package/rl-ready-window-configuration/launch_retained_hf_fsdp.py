@@ -79,6 +79,8 @@ def capture_mounts(cfg, bundle):
         if Path(name).name!=name or path.resolve()!=path or hashlib.sha256(path.read_bytes()).hexdigest()!=expected:
             raise ValueError('capture verification tool differs: '+name)
     runtime = capture_runtime(cfg)
+    if cfg['capture_mounts'].get('consumer_source_members'):
+        args += ['-e','OMNI_CAPTURE_CONSUMER_ROOT='+str(allowed['overlays'])]
     for role in ('consumer_source','consumer_wrapper'):
         if role in runtime:
             args += ['-e','OMNI_CAPTURE_'+role.upper()+'='+runtime[role]]
@@ -115,10 +117,16 @@ def main(config,check_capture=False,timeout_recovery=None):
     bundle = config.parent
     verify_staged_inputs(cfg, bundle)
     preflight_receipt = bundle/'CAPTURE-PREFLIGHT.json'
+    if 'generation' in cfg:
+        if cfg['generation'].get('rollout_backend') is None:
+            admission_kind,admission_ref='generation_inventory_ref',cfg['generation']['generation_inventory_ref']
+        else:
+            from resident_input_admission import admission_input
+            admission_kind,admission_ref=admission_input(cfg)
     if 'generation' in cfg and not check_capture:
         proof = json.loads(preflight_receipt.read_bytes())
         if (proof['train_config_sha256'] != config_sha or
-                proof['inventory_sha256'] != cfg['generation']['generation_inventory_ref']['sha256']):
+                proof.get('dataset_sha256' if admission_kind=='dataset_ref' else 'inventory_sha256') != admission_ref['sha256']):
             raise ValueError('capture preflight belongs to a different configuration or inventory')
     stage = bundle/'tree'
     hot = Path(cfg['hot'])
@@ -191,6 +199,34 @@ def main(config,check_capture=False,timeout_recovery=None):
             # /omni-hot alias still serves framework caches and working dirs.
             if hot.resolve()!=hot or hot!=bundle/'hot':raise ValueError('uncanonical resident output')
             args+=['--mount',f'type=bind,src={hot},dst={hot}']
+        replay=cfg.get('generation',{}).get('closed_first_window')
+        if replay:
+            w=Path(replay['window']);old=w.parents[2];h=old/'hot'
+            if (old.parent!=bundle.parent or old==bundle or w!=h/'windows/000000' or w.resolve()!=w
+                    or replay['config']['path']!=str(old/'TRAIN.local.json') or replay['terminal']['path']!=str(h/'EXIT.json')
+                    or replay['inventory']['path']!=str(w/'cohort/GENERATION-INVENTORY.json')):
+                raise ValueError('unexpected replay source paths')
+            for key in ('config','terminal','inventory'):
+                if hashlib.sha256(Path(replay[key]['path']).read_bytes()).hexdigest()!=replay[key]['sha256']:
+                    raise ValueError('replay source changed: '+key)
+            read=lambda p:json.loads(p.read_bytes())
+            stopped=read(h/'EXIT.json');old_cfg=read(old/'TRAIN.local.json');intent=read(h/'INTENT.json')
+            state=json.loads(subprocess.check_output(['docker','inspect',stopped['container_id']]))[0]
+            if (state['Id']!=read(h/'CONTAINER.json')['container_id'] or state['State']['Status']!='exited'
+                    or not stopped['exit_code'] or stopped['exit_code']!=state['State']['ExitCode']
+                    or (h/'resident/results').exists() or len(list((h/'windows').iterdir()))!=1
+                    or intent['config_sha256']!=replay['config']['sha256'] or intent['boot_id']!=cfg['boot_id']
+                    or old_cfg['existing_guard']!=cfg['existing_guard'] or old_cfg['initial_actor']!=cfg['initial_actor']):
+                raise ValueError('replay requires a terminal owner before any consumer command')
+            if not check_capture:
+                if intent['guard_inode']!=os.fstat(guard.fileno()).st_ino:raise ValueError('replay guard changed')
+                claim=old/'RECOVERY-CONSUMER.json'
+                with claim.open('x') as f:
+                    json.dump(dict(inventory=replay['inventory'],consumer_config_sha256=config_sha),f);f.flush();os.fsync(f.fileno())
+                fd=os.open(old,os.O_DIRECTORY)
+                try:os.fsync(fd)
+                finally:os.close(fd)
+            args+=['--mount',f'type=bind,src={w},dst={w},readonly']
         if 'restore_checkpoint' in cfg:
             cp=Path(cfg['restore_checkpoint']['directory'])
             command=cfg.get('restore_command')
@@ -234,21 +270,45 @@ sys.path.insert(0, '/sealed')
 from bounded_actor_step import capture_preflight
 loaded = time.monotonic()
 spec = json.loads(Path(sys.argv[1]).read_bytes())
-result = capture_preflight(spec, Path('/omni-hot'))
-if spec.get('formal_sampled'):
-    from dependencies import ROOT, require
-    from fresh_adapter import scope
-    from run_package import read
-    native = read(spec['generation']['pending_capture_ref'])
-    pending = read(native['pending_capture_ref'])
-    cohort = Path(pending['cohort_root'])
-    with scope():
-        from cohort_io import load
-        adapter = load(ROOT/'fresh-cohort-successor/consumer.py', 'preflight_consumer').legacy
-        origins = adapter.recording_map(read(cohort/'CONSUMER.json'), adapter.Session())
-    require(all(row['record']['recording_ref_id'] in origins for row in read(cohort/'SELECTED.json')['draws']),
-            'selected TRAIN recording missing from consumer map')
-    result['recording_origins'] = len(origins)
+if spec['generation'].get('rollout_backend')=='resident_hf':
+    from resident_input_admission import validate
+    from run_package import read,pin
+    result=validate(spec,read,pin)
+    from resident_dataset_commands import next_window
+    initial=spec['initial_actor']; generation=spec['generation']
+    prior=dict(kind='branch_initial',step=0,version=initial['version'],clock=read(initial['clock_ref']))
+    cmd=next_window(spec,Path('/omni-hot'),0,dict(sha256='cpu-readback'),initial['branch_ref'],prior,generation['initial_policy_ref'],[])
+    pending=read(read(cmd['pending_capture_ref'])['pending_capture_ref'])
+    plan=read(pending['selected_cohort_ref'])
+    if len(plan['draws'])!=result['groups']:raise ValueError('first window size differs')
+    from capture_stage import generation_result
+    from bounded_actor_step import generation_sources
+    cfg=read(pending['input_ref'])
+    with generation_sources(spec):
+        from fresh_adapter import scope
+        with scope():
+            from official import sources,annotation
+            from fresh_material import node_screen_packet
+            with sources(cfg) as (bound,_):
+                for draw in plan['draws']:
+                    gold=annotation(draw,bound);origin=read(draw['recording_origin_ref'])
+                    clock=read('/omni-hot/windows/000000/cohort/RESERVED-CLOCK.json')
+                    packet=node_screen_packet(draw,clock['groups'][draw['group_id']]['snapshot'],gold,origin)
+                    from capture_protocol import resident_packet
+                    wire=resident_packet(packet,read(cfg['capture']['profile_ref']),dict(group_id=draw['group_id'],
+                        episode_id=draw['group_id']+':e0',node='S1',fold=packet['branch'],attempt_id='cpu-readback',
+                        replicate=0,seed=cfg['capture']['seed'],parents=[],run_id=plan['version'],boot_id=spec['boot_id'],
+                        query_id=packet['sample_id'],split='TRAIN'))
+                    if wire['wire']['seed']!=cfg['capture']['seed']:raise ValueError('wrong seed')
+    result['prepared_first_window']=len(plan['draws'])
+    if generation.get('closed_first_window'):
+        from resident_dataset_commands import recovered_command
+        from resident import formal_window
+        cmd=recovered_command(spec,0,dict(sha256='readback'),initial['branch_ref'],prior)
+        formal_window(spec,cmd,initial['branch_ref'],prior,[])
+        result['verified_replay_inventory']=cmd['generation_inventory_ref']['sha256']
+else:
+    result=capture_preflight(spec, Path('/omni-hot'))
 print(json.dumps(dict(result=result, import_seconds=loaded-start, audit_seconds=time.monotonic()-loaded)))
 """
             args += [image,'python3','-B','-c',entry,'/sealed/'+config.name]
@@ -256,10 +316,10 @@ print(json.dumps(dict(result=result, import_seconds=loaded-start, audit_seconds=
             observed = json.loads(subprocess.check_output(args,text=True,timeout=600).splitlines()[-1])
             finished = time.monotonic()
             result = observed['result']
-            if not (result['groups'] > 0 and result['inventory_files'] > 0):
+            if not (result['groups'] > 0 and result.get('input_files',result.get('inventory_files',0)) > 0):
                 raise ValueError('capture preflight did not verify a real cohort')
             save(preflight_receipt,dict(result,train_config_sha256=config_sha,
-                inventory_sha256=cfg['generation']['generation_inventory_ref']['sha256'],
+                **{('dataset_sha256' if admission_kind=='dataset_ref' else 'inventory_sha256'):admission_ref['sha256']},
                 timing_seconds=dict(host_checks_and_setup=prepared-entered, cpu_container=finished-prepared,
                                     container_import=observed['import_seconds'], capture_audit=observed['audit_seconds'])))
             print(json.dumps(result))

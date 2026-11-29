@@ -197,6 +197,35 @@ def hf_prefill_rows(q,k,v,kw,use):
     return torch.stack(rows)
 
 
+def hf_cached_token_rows(q,k,v,kw,use):
+    """One new token per row over an unpadded DynamicCache, on original absolute tiles."""
+    import torch
+    batch,heads,n,dim=q.shape
+    m=k.shape[-2]
+    if (torch.is_grad_enabled() or n!=1 or m<=1 or heads!=32 or dim!=128
+            or k.shape!=v.shape or k.shape[0]!=batch or k.shape[-1]!=dim
+            or kw.get('dropout_p',0.) or kw.get('is_causal')):
+        raise ValueError('unexpected HF cached token geometry')
+    mask=kw.get('attn_mask')
+    if mask is not None:
+        if mask.shape!=(batch,1,1,m) or not (
+                bool(mask.all()) if mask.dtype==torch.bool else mask.is_floating_point() and bool((mask==0).all())):
+            raise ValueError('cached decode requires a fully visible, unpadded prefix')
+    if k.shape[1]==32 and not kw.get('enable_gqa'):
+        def recover(x):
+            group=x.reshape(batch,4,8,m,dim)
+            if not torch.equal(group,group[:,:,:1].expand_as(group)):
+                raise ValueError('cached KV heads are not repeated groups')
+            return group[:,:,0]
+        k,v=recover(k),recover(v)
+    elif k.shape[1]!=4 or not kw.get('enable_gqa'):
+        raise ValueError('invalid cached KV groups')
+    return torch.stack([torch.cat([use(q[b,i*8:(i+1)*8].transpose(0,1),
+            k[b,i:i+1].transpose(0,1),v[b,i:i+1].transpose(0,1),[1],[m],
+            scale=kw.get('scale') or 128**-.5) for i in range(4)],dim=1).transpose(0,1)
+            for b in range(batch)])
+
+
 def attach_hf(text, layers, unwrap, *, training_vjp=False, tiled_layers=()):
     """Intercept the real HF SDPA call inside the selected decoder attention only."""
     import torch
@@ -217,7 +246,8 @@ def attach_hf(text, layers, unwrap, *, training_vjp=False, tiled_layers=()):
                 raise ValueError('unexpected HF SDPA call ABI')
             q, k, v = args
             use=fixed if active[-1][0] in tiled_layers else compute
-            result=hf_prefill_rows(q,k,v,kw,use)
+            rows=hf_prefill_rows if q.shape[-2]==k.shape[-2] else hf_cached_token_rows
+            result=rows(q,k,v,kw,use)
             counts[active[-1][0]] += 1
             return result
 

@@ -5,6 +5,17 @@ from pathlib import Path
 from dependencies import require,local_path
 from run_package import pin,read
 
+def require_prepared_screen_binding(prepared_ref, request, origin_config):
+    """Bind the selected frozen panel to the exact formal DATA request."""
+    require(isinstance(prepared_ref,dict) and set(prepared_ref)=={'path','sha256','bytes'},
+            'independent S1 has no pinned prepared screen request')
+    pinned=pin(prepared_ref['path'])
+    require(pinned==prepared_ref and request.get('prepared_screen_request_ref')==pinned
+            and origin_config.get('prepared_screen_request_ref')==pinned,
+            'manifest, DATA request and controller config select different S1 dataset')
+    return pinned
+
+
 def outcome_mix(sampling):
     import math
     mix=sampling['error_success']
@@ -29,6 +40,30 @@ def panel_selection(pool,sampling):
     """Read the already sampled rows in their sealed order; never sample their actions."""
     panel_binding(pool,sampling)
     roster=read(pool['inputs_ref']);evidence=read(roster['screen']);design=evidence['configuration']
+    if 'training_subset' in roster:
+        from balanced_panel_subset import select
+        spec=roster['training_subset'];parent=read(spec['pool']);pr=read(parent['inputs_ref'])
+        require(design.get('sampling_design')=='all-fold-errors-union-v1' and 'training_subset' not in pr
+                and {k:v for k,v in roster.items() if k not in ('training_subset','draws','count','cells')}==
+                    {k:v for k,v in pr.items() if k not in ('draws','count','cells')}
+                and sampling['seed']==spec['design']['seed']
+                and {k:v for k,v in pool.items() if k not in ('inputs_ref','version','sampling')}==
+                    {k:v for k,v in parent.items() if k not in ('inputs_ref','version','sampling')},
+                'different parent error union')
+        full,_=panel_selection(parent,parent['sampling'])
+        plan,report=select(evidence['selected'],spec['design'])
+        require(report==spec['distribution'] and len(plan)==sampling['sample_count']==roster['count']
+                and roster['draws']==[dict(pr['draws'][i],outcome_conditional_inclusion=p) for i,p,_,_ in plan],
+                'subset lost mandatory recordings or changed balanced membership')
+        draws=[];used=Counter();cells=Counter()
+        for j,(i,p,g,n) in enumerate(plan):
+            d=full[i];q=1/(n-used[g]);probs=dict(d['panel_probabilities'],outcome_conditional_inclusion=p)
+            draws.append(dict(d,draw_index=j,cell=dict(d['cell'],allocation_group=list(g)),cell_draw_index=used[g],
+                conditional_within_cell_probability=q,conditional_record_probability=q,panel_probabilities=probs))
+            used[g]+=1;cells[d['cell']['fold']+'/'+d['cell']['outcome']]+=1
+        require(dict(cells)==roster['cells'],'subset cells differ')
+        return draws,dict(samples=len(plan),cells=dict(cells),inputs_ref=pool['inputs_ref'],selection_ref=roster['screen'],
+            order='seeded balanced subset of full error union',population_scope=pool['population_scope'],fresh_actions=False)
     require(roster['schema']=='frozen-s1-screen-roster-v1' and roster['node']=='S1' and roster['split']=='TRAIN'
         and roster['fresh_actions'] is False and roster['frozen_membership'] is True
         and roster['system_version']==pool['system_version']==design['system_version']
@@ -39,21 +74,33 @@ def panel_selection(pool,sampling):
         and len(evidence['selected'])==len(roster['draws'])==roster['count']==sampling['sample_count'],
         'incomplete or different frozen panel')
     seen=set(); cells=Counter();used=Counter();draws=[]
+    union=design.get('sampling_design')=='all-fold-errors-union-v1'
+    if union:
+        require(design.get('cap_per_domain_fold_outcome') is None and design['training_folds']=='all',
+                'full error union cannot restrict cells or folds')
     for idx,(entry,s) in enumerate(zip(roster['draws'],evidence['selected'])):
         record=read(entry['record_ref']);origin=read(entry['recording_origin_ref']);obs=read(record['screen_observation_ref'])
         rid=entry['reference_id'];fold=entry['fold'];kind=entry['outcome'];domain=record['domain']
+        bucket=s.get('sampling_cell',kind)
+        dimensional=union or design.get('sampling_design')=='fold-label-dimensions-v2'
+        if dimensional:
+            gold=set(s['supervision']['present_types']);miss=set(s['missed']);extra=set(s['extra'])
+            dims=[d for d,on in [('missed_gold',miss),('hit_with_extra',(gold-miss) and extra),('false_positive',extra)] if on]
+            require(s['supervision']==obs['supervision'] and miss<=gold and extra<=set(s['supervision']['annotated_types'])-gold
+                and entry['dimensions']==s['dimensions']==obs['dimensions']==dims and entry['sampling_cell']==obs['sampling_cell']==bucket
+                and bucket==(kind if kind!='extra' else 'hit_extra' if gold else 'absent_extra'),'different fold dimension or stratum')
         require(rid==s['reference_id']==record['recording_ref_id']==origin['recording_ref_id']==obs['reference_id'] and rid not in seen
             and record['source']==origin['source']=='SLURP' and record['split']==origin['split']==obs['split']=='TRAIN'
             and record['source_id']==origin['source_id']==obs['source_id'] and domain==origin['domain']==obs['domain']
             and record['synthetic_fixture'] is False and obs['node']=='S1' and s['split']=='selection'
             and fold==s['fold']==obs['fold'] and fold in roster['folds'] and kind==s['outcome']==obs['outcome']
-            and kind in design['cap_per_domain_fold_outcome'] and obs['source_component']==s['component']
+            and (bool(dims) if union else bucket in design['cap_per_domain_fold_outcome']) and obs['source_component']==s['component']
             and obs['collection_ref']==s['seal'] and obs['response_ref']==s['receipt']['response_ref']
             and obs['source_wire']==s['source_wire'] and record['online']['node_input_ref']==obs['packet_ref']==s['packet']
             and record['outcome']==('success' if kind in ('correct_empty','correct_positive') else 'error'),
             'S1 selection order, observation or recording differs')
-        seen.add(rid);key='/'.join(('selection',domain,fold,kind));n=evidence['counts'][key]
-        k=min(design['cap_per_domain_fold_outcome'][kind],n)
+        seen.add(rid);key='/'.join(('selection',domain,fold,bucket));n=evidence['sampling_cell_counts' if dimensional else 'counts'][key]
+        k=n if union else min(design['cap_per_domain_fold_outcome'][bucket],n)
         probs={name:entry[name] for name in ('fold_probability','panel_conditional_inclusion','outcome_conditional_inclusion')}
         require(all(value==s[name] and type(value) in (int,float) and 0<value<=1 for name,value in probs.items())
             and probs['outcome_conditional_inclusion']==k/n and used[key]<k,'invalid S1 stratum probability')
@@ -61,11 +108,15 @@ def panel_selection(pool,sampling):
         # remains a uniform ordered sample without replacement from n candidates.
         j=used[key];q=1/(n-j);used[key]+=1;cells[fold+'/'+kind]+=1
         draws.append(dict(record=record,recording_origin_ref=entry['recording_origin_ref'],draw_index=idx,
-            duplicate_occurrence=1,cell=dict(domain=domain,source='SLURP',fold=fold,outcome=kind,balance_key='fold_outcome'),
+            duplicate_occurrence=1,cell=dict(domain=domain,source='SLURP',fold=fold,outcome=kind,balance_key='fold_outcome',**({'sampling_cell':bucket,'dimensions':dims} if dimensional else {})),
             cell_draw_index=j,conditional_source_probability=1.,conditional_within_cell_probability=q,conditional_record_probability=q,
             inclusion_probability=None,random_output_position_probability=None,
             unavailable_probability_reason='conditional on the assigned fold, selection partition and observed cell; whole-TRAIN marginal unknown',
             panel_probabilities=probs))
+    if union:
+        require(dict(used)=={k:n for k,n in evidence['sampling_cell_counts'].items()
+            if k.rsplit('/',1)[-1] in ('miss','mixed','hit_extra','absent_extra')},
+            'not every error in the selection partition was included')
     require(dict(cells)==roster['cells'],'sealed S1 cells differ')
     return draws,dict(samples=len(draws),cells=dict(cells),inputs_ref=pool['inputs_ref'],selection_ref=roster['screen'],
         order='frozen outcome sampling order',population_scope=pool['population_scope'],fresh_actions=False)

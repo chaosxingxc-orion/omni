@@ -12,9 +12,11 @@ def observe(hot, sequence):
     exchange=hot/'resident'
     owner=read(exchange/'OWNER.json')
     root=exchange/'results'/f'{sequence:06d}'
-    intent=read(root/'COMMAND-INTENT.json')
-    cmd=intent['command']
-    if (cmd['run_id']!=owner['run_id'] or cmd['sequence']!=sequence or
+    cfg=read(hot.parent/'TRAIN.local.json')
+    local=cfg['generation'].get('rollout_backend')=='resident_hf'
+    command_path=root/'COMMAND-INTENT.json'
+    cmd=read(command_path)['command'] if command_path.is_file() or not local else None
+    if ((cmd is not None and (cmd['run_id']!=owner['run_id'] or cmd['sequence']!=sequence)) or
             len(owner['objects'])!=8 or len({row[0] for row in owner['objects']})!=8):
         raise ValueError('unexpected actor command or rank owners')
     stamps=[]
@@ -28,8 +30,32 @@ def observe(hot, sequence):
         add('load_intent',rank(hot,'LOAD-INTENT'))
         add('worker_built',rank(hot,'WORKER-BUILT'))
         add('resident_ready',[exchange/'READY.json'])
-    add('command',[root/'COMMAND-INTENT.json'])
-    cfg=read(hot.parent/'TRAIN.local.json')
+    rollout={}
+    if local and sequence==0 and cfg['generation'].get('closed_first_window'):
+        source=cfg['generation']['closed_first_window']; sealed=read(Path(source['inventory']['path']))
+        if cmd and cmd['generation_inventory_ref']!=source['inventory']:
+            raise ValueError('consumed a different recovery window')
+        rollout=dict(recovered_inventory_sha256=source['inventory']['sha256'],
+                     recovered_recordings=len(read(Path(sealed['files']['SELECTED.json']['path']))['draws']))
+    elif local:
+        cohort=hot/'windows'/f'{sequence:06d}'/'cohort'
+        plan=read(cohort/'SELECTED.json')
+        reservation=cohort/'RESIDENT-GENERATION-INTENT.json'
+        if reservation.exists():
+            import hashlib
+            intent=read(reservation)
+            if (intent['owner']['run_id']!=owner['run_id'] or intent['owner']['sequence']!=sequence or
+                    intent['window']['sha256']!=hashlib.sha256((cohort/'SELECTED.json').read_bytes()).hexdigest()):
+                raise ValueError('rollout intent belongs to a different window')
+            add('rollout_intent',[reservation])
+        generated=[cohort/'groups'/str(d['draw_index'])/'GENERATED.json' for d in plan['draws']]
+        present=[p for p in generated if p.is_file()]
+        if present:
+            add('first_group',[min(present,key=lambda p:p.stat().st_mtime_ns)])
+        add('all_generated',generated)
+        add('rollout_closed',[cohort/'GENERATION-INVENTORY.json'])
+        rollout=dict(generated_recordings=len(present),planned_recordings=len(generated))
+    add('command',[command_path])
     folder=root/cfg['generation']['runtime']['cohort_dir']
     batch=list(folder.glob('REFERENCE-BATCH-*.json'))
     if len(batch)>1:raise ValueError('ambiguous reference roster')
@@ -64,9 +90,9 @@ def observe(hot, sequence):
                 raise ValueError('unaccepted indexed consumer')
             extra=dict(layout=files['layout'],online_bytes=files['refs']['online']['bytes'],
                        indexed_groups=len(online['groups']),published_episodes=complete['complete_episodes'])
-    return dict(**extra,metric='single_actor_host_marker_intervals',run=cmd['run_id'],sequence=sequence,
-                generation_sha256=cmd['generation_inventory_ref']['sha256'],ranks=len(owner['objects']),
-                latest=stamps[-1][0],intervals_s=timings,stamps_ns=dict(stamps),
+    return dict(**extra,**rollout,metric='single_actor_host_marker_intervals',run=owner['run_id'],sequence=sequence,
+                generation_sha256=cmd['generation_inventory_ref']['sha256'] if cmd else None,ranks=len(owner['objects']),
+                latest=stamps[-1][0] if stamps else None,intervals_s=timings,stamps_ns=dict(stamps),
                 reference=read(batch[0]) if batch else None)
 
 if __name__=='__main__':
