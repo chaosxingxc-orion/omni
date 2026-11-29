@@ -29,6 +29,17 @@ def check(root):
     (base/'tree'/rel).write_text('[]');(base/'tree'/rel.with_name('HISTORICAL.json')).write_text('not JSON')
     out=root/'release';manifests=copy_base(base,out);assert manifests=={rel}
     rebind_manifests(out/'tree',root/'logical',members=manifests)
+    jev=root/'jev-checkout';logical_module=jev/'src/multimodal_jev/local_config.py'
+    staged=out/'tree/jev/src/multimodal_jev/local_config.py';staged.parent.mkdir(parents=True)
+    staged.write_text('def resolve(): return 1\n')
+    binding=out/'tree'/rel
+    old=dict(path=str(logical_module),sha256='a'*64,bytes=1)
+    binding.write_text(json.dumps({'sources':[old],str(logical_module):{'sha256':old['sha256'],'bytes':1}}))
+    rebind_manifests(out/'tree',root/'logical',members=manifests,jev_logical_root=jev)
+    result=json.loads(binding.read_text());fresh=dict(pin(staged),path=str(logical_module))
+    assert result['sources']==[fresh] and result[str(logical_module)]=={k:fresh[k] for k in ('sha256','bytes')}
+    staged.unlink();outside=root/'outside.py';outside.write_text('unbound');staged.symlink_to(outside)
+    rejected(lambda:rebind_manifests(out/'tree',root/'logical',members=manifests,jev_logical_root=jev))
     print('PASS: explicit sources, checkpoint members, release binding manifests; changed and missing members rejected')
 
 if __name__=='__main__':

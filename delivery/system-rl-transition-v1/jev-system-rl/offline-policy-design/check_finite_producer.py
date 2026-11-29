@@ -1,5 +1,6 @@
 """CPU checks for the original capture admission, transport and package role."""
 import argparse
+import importlib
 import json
 from pathlib import Path
 import tempfile
@@ -110,13 +111,51 @@ def mailbox(base, *, blocked):
     assert sum(x[0]=='intent' for x in trace)==2
 
 
+def installed_release(root, processor):
+    from dependencies import local_path
+    from release_completion import pin, require_closed_release
+    from package_inputs import configured_processor
+    root=root.resolve()
+    assert require_closed_release(root)['persistence_receipt']
+    tree=root/'tree'; impl=tree/'parents/jev-system-rl/implementation'
+    assembly=json.loads((root/'ASSEMBLY.json').read_bytes())
+    for name, claim in assembly['final_owner_assertions'].items():
+        assert (tree/name).resolve().is_relative_to(tree) and pin(tree/name)==claim['actual']
+    for directory,names in ((impl,('formal_rollout','capture_stage','iteration','budget_counts',
+                                  'capture_protocol','cohort_capture','transition_static_inputs')),
+                            (impl.parent/'offline-policy-design',('package_roles','compile_fresh_generation','package_inputs'))):
+        for name in names:
+            assert Path(importlib.import_module(name).__file__).resolve()==directory/(name+'.py')
+    from multimodal_jev import local_config
+    resolver=tree/'jev/src/multimodal_jev/local_config.py'
+    refs=[r for r in json.loads((impl/'SOURCE-PINS.json').read_bytes())['sources']
+          if r['path'].endswith('/multimodal_jev/local_config.py')]
+    ref,=refs
+    assert Path(local_config.__file__).resolve()==resolver==local_path(ref['path'])
+    assert dict(pin(resolver),path=ref['path'])==ref
+    from formal_rollout import provider_modules
+    with provider_modules() as modules:
+        assert all(Path(m.__file__).resolve().is_relative_to(tree) for m in modules)
+    import sys
+    import transformers.utils as utils
+    import transformers.utils.import_utils as import_utils
+    probes=(utils.is_torch_npu_available,import_utils.is_torch_npu_available)
+    assert all(callable(op) for op in configured_processor(processor))
+    assert probes==(utils.is_torch_npu_available,import_utils.is_torch_npu_available)
+    assert 'torch_npu' not in sys.modules, 'CPU package role imported the NPU backend'
+    return dict(owners=len(assembly['final_owner_assertions']),cpu_processor=True,model_calls=0)
+
+
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--retain-fixture',type=Path)
+    p.add_argument('--release',type=Path);p.add_argument('--model-processor',type=Path)
     a=p.parse_args()
+    if bool(a.release)!=bool(a.model_processor):p.error('--release and --model-processor must be supplied together')
     with tempfile.TemporaryDirectory() as temp:
         base=Path(temp)
         report=run(base)
         mailbox(base/'positive',blocked=False)
         mailbox(base/'blocked',blocked=True)
+        if a.release:report['installed_release']=installed_release(a.release,a.model_processor)
         print(json.dumps(dict(report,mailbox=['prepare_all_before_dispatch','same_intents_on_restart','low_archive_blocks_dispatch'])))
     if a.retain_fixture:fixtures(a.retain_fixture)

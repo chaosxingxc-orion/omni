@@ -115,6 +115,14 @@ def build_delta(manifest, output):
   assert pin(ref['path'])==ref,'delta input drift: '+ref['path']
   return Path(ref['path'])
  base=Path(c['base']);out=Path(output).resolve();logical=Path(c['logical_root'])
+ jev_logical=Path(c['jev_logical_root']) if 'jev_logical_root' in c else None
+ if jev_logical is not None:
+  assert jev_logical.is_absolute() and '..' not in jev_logical.parts and not (
+   jev_logical.is_relative_to(logical) or logical.is_relative_to(jev_logical)), 'invalid Jev logical root'
+ def logical_path(rel):
+  if rel.parts[:1]==('parents',):return logical/Path(*rel.parts[1:])
+  assert jev_logical is not None and rel.parent==Path('jev/src/multimodal_jev') and rel.suffix=='.py', 'unsupported delta source namespace'
+  return jev_logical/Path(*rel.parts[1:])
  require_closed_release(base)
  assert checked(c['base_assembly_ref'])==base/'ASSEMBLY.json'
  assert not out.exists() and not out.is_relative_to(base),'new successor outside parent required'
@@ -133,6 +141,7 @@ def build_delta(manifest, output):
  for row in c['changes']:
   rel=Path(row['target'])
   assert not rel.is_absolute() and '..' not in rel.parts and str(rel) not in names
+  logical_path(rel)
   names.add(str(rel));target=base/'tree'/rel
   if row.get('base_ref'):
    assert checked(row['base_ref'])==target
@@ -180,12 +189,11 @@ def build_delta(manifest, output):
  pins=json.loads(pins_path.read_bytes());by_path={r['path']:r for r in pins['sources']}
  for row,_ in edits:
   rel=Path(row['target'])
-  assert rel.parts[0]=='parents','only explicit original parent namespace supported'
-  path=str(logical/Path(*rel.parts[1:]));by_path[path]=dict(pin(out/'tree'/rel),path=path)
+  path=str(logical_path(rel));by_path[path]=dict(pin(out/'tree'/rel),path=path)
  pins['sources']=[by_path[k] for k in sorted(by_path)]
  pins_path.write_text(json.dumps(pins,indent=2)+'\n')
  from source.release_members import rebind_manifests
- rebind_manifests(out/'tree',logical,members=manifests|{Path(n) for n in names})
+ rebind_manifests(out/'tree',logical,members=manifests|{Path(n) for n in names},jev_logical_root=jev_logical)
  derived=[]
  # Authenticate every inherited change: edits or deterministic source manifests.
  manifest_names={'SOURCE-PINS.json','SOURCEPINS.json','PARENT-PINS.json','DEPENDENCY-PINS.json','DEPENDENCIES.json','PIN.repair-v2.json','SOURCE-CLOSURE.json','CAPTURE-CLOSURE.json','OVERLAY.json','ASSEMBLED-BINDING.json'}

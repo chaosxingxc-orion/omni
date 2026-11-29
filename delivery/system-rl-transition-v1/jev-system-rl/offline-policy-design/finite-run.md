@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | `producer_input_inventory.py collect <STATIC-RUN-PLAN.json> <local-dir>` / `verify <INPUT-INVENTORY.json> <staged-root>` | 已封存窗口和原采样器的依赖清单 | 只投影本阶段实际读取的音频、原报文和数据引用；复制到生产主机后按原文件摘要核对。静态读回不登记新轨迹或放行派发。 |
 | 原控制器 `formal_rollout.py --iteration ITERATION.json --experiment EXPERIMENT.json --site SITE.json [--prepare-only]` | 生产机本地的原控制器配置、冻结窗口、实际 endpoint 和已授权账本 | 在同一原 mailbox 保存各来源请求及准备回执，等全代登记后派发。复用原 guard、请求账本及排空；正式模式检查归档空间和 inode。更新只由常驻训练端执行。 |
+| `check_finite_producer.py --release <封版目录> --model-processor <只读模型目录>` | 本地已封闭生产者版本、固定镜像和实际 Omni 处理器目录 | 读回封版清单和实际模块位置；在无网络、无 NPU 设备的容器内初始化 CPU 处理器并复验旧登记、重启复用、归档不足拦截。没有模型推理或正式采样。 |
 | `compile_fresh_generation.py --experiment finite-experiment.template.json --site SITE.json` | 原采样控制器的准备凭据、真实 endpoint 回执、策略及父节点版本 | 从原 `SELECTED`、`RESERVED-CLOCK` 和数据引用生成 `SOURCE-ROSTER.json`、`SOURCE-BINDINGS.json` 及 `GENERATION.json`。不启动服务，不从事后回包推测本次 run。|
 | `prepare_finite_kit.py --experiment finite-fresh.experiment.json --site SITE.json` | 计划摘要、训练部署绑定、候选目标、包间隔、课程阶段 | 打包首代常驻消费者，无需 READY 或 payload。历史单包诊断使用 `finite-diagnostic.experiment.json`，不能发布成正式包。|
 | `stage_finite_actor.py /absolute/kit/STAGE.json` | 计算主机真实本地盘、原 trainer/初始权重、已转入的 kit | 在同一文件系统验证依赖和挂载布局后原子发布 TRAIN 配置。之后沿原 guard 调用 `launch_retained_hf_fsdp.py --config <TRAIN.local.json>`。|
@@ -19,6 +20,8 @@
 统一配置中 `FINITE_CAPTURE_REQUESTS` 按来源列原请求序号、`input_ref` 和实际 `endpoint_ref`；`RESERVED_CAPTURE_SESSIONS` 按同名来源配置 `capture_root`、`boot_id` 和 `lanes`。原控制器先准备所有来源，生产者登记时直接从 `PREPARED.json` 补齐摘要、`SELECTED.version` 和实际 endpoint，无需在两个入口之间改配置。S2 另给 `parent_folds_ref`，按原 S1 请求关联已验收 fold。原控制器和各 lane 用当前 boot 及不可变的输入、Clock 和 endpoint 验证登记后才放行请求。同一登记可以重读，已开始的旧窗口不能开成新运行。
 
 采样控制器与封包进程运行在同一获授生产机。采样直连本机推理端口，资源代理复用原服务 guard inode 和原账本。封包处理完整录音组，半成品不得发布 READY。生产者和消费者共读同一配置引用的 objective、profile 和 settings。每包按不同录音数计：八卡 micro 8 × 累积 2 总计 128 个轨迹槽，G4 且每条录音一个状态时最多 32 条录音，混编时按全部实际状态核算。
+
+生产者部署使用原 `build.py --delta-manifest <封存差异> --output <本地新目录>`，从已封闭父版本固定实际模块。差异清单以 `logical_root` 和 `jev_logical_root` 分别绑定控制器和 Jev 宏解析器；不从镜像中碰巧可见的工作区加载宏解析器。运行容器将封版树、静态输入和模型只读挂载，CPU 封包的缓存和热目录单独放本地盘。镜像中的 NPU 扩展仅服务于真正的设备任务；封包入口的处理器初始化不需要该扩展。
 
 `ROLE_PLAN_READ_ROOT` 是归档和 kit 编制端可读的登记目录，包含 `REGISTERED.json`、`GENERATION.json` 和 `SOURCE-BINDINGS.json`。`PRODUCER_ROLE_BINDINGS` 配置本机 capture roots、hot、boot、guard、发布 fence、processor 和持久盘预算。`ARCHIVE_ROLE_BINDINGS` 配置独立客户端、`client_ref`、`archive_root` 和 `archive_workload_bytes`。使用 `closed_pull`（`host`、`source_root`、`timeout_seconds`、`max_package_bytes`）时，独立端先从原生产机自动拉取登记三件套，核对后最后提交 `REGISTERED.json`；再成组拉取未归档序号的清单和对应的已封闭对象。也可用已验收的只读源挂载。源 boot、索引、字节上限、摘要、传输退出状态和独立归档准入都通过后才发布 READY。
 

@@ -24,7 +24,7 @@ def binding_member(rel):
     return rel.parts[:1]==('parents',) and (rel.name in MANIFEST_NAMES or rel.as_posix() in EXECUTION_CONFIGS)
 
 
-def rebind_manifests(tree,logical_root,*,members):
+def rebind_manifests(tree,logical_root,*,members,jev_logical_root=None):
     # Only paths from the sealed input inventory or the actual package copy.
     paths=[]
     for rel in sorted(set(map(Path,members))):
@@ -33,24 +33,28 @@ def rebind_manifests(tree,logical_root,*,members):
         if '..' in rel.parts or p.resolve()!=p.absolute() or not p.is_file():
             raise ValueError('invalid or missing manifest: '+str(p))
         if p.stat().st_size:paths.append(p)
+    roots=[(logical_root,tree/'parents')]
+    if jev_logical_root is not None:roots.append((jev_logical_root,tree/'jev'))
+    def bound_ref(path):
+        for logical,physical in roots:
+            if path.is_relative_to(logical):
+                actual=physical/path.relative_to(logical)
+                if not actual.resolve().is_relative_to(physical.resolve()):
+                    raise ValueError('manifest dependency escapes release: '+str(path))
+                if actual.is_file() and actual.stat().st_size:return pin(actual)
+                return None
     def visit(v):
         if isinstance(v,list):return [visit(x) for x in v]
         if not isinstance(v,dict):return v
         out={k:visit(x) for k,x in v.items()}
         for key,row in list(out.items()):
             if isinstance(key,str) and key.startswith('/') and isinstance(row,dict) and row.get('sha256'):
-                path=Path(key)
-                if path.is_relative_to(logical_root):
-                    actual=tree/'parents'/path.relative_to(logical_root)
-                    if not actual.resolve().is_relative_to((tree/'parents').resolve()):raise ValueError('manifest dependency escapes release: '+str(path))
-                    if actual.is_file() and actual.stat().st_size:
-                        bound=pin(actual);out[key]=dict(row,sha256=bound['sha256'],bytes=bound['bytes'])
+                bound=bound_ref(Path(key))
+                if bound:out[key]=dict(row,sha256=bound['sha256'],bytes=bound['bytes'])
         if isinstance(out.get('path'),str) and out.get('sha256'):
             path=Path(out['path'])
-            if path.is_relative_to(logical_root):
-                actual=tree/'parents'/path.relative_to(logical_root)
-                if not actual.resolve().is_relative_to((tree/'parents').resolve()):raise ValueError('manifest dependency escapes release: '+str(path))
-                if actual.is_file() and actual.stat().st_size:out.update(dict(pin(actual),path=str(path)))
+            bound=bound_ref(path)
+            if bound:out.update(dict(bound,path=str(path)))
         return out
     for _ in range(20):
         changed=False

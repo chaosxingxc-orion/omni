@@ -9,8 +9,14 @@ from reward_kernel import check
 
 def configured_processor(path):
     """Only the tokenizer/feature extractor and installed Thinker position operator; no model weights."""
-    from transformers import Qwen3OmniMoeProcessor,AutoConfig
-    from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerForConditionalGeneration as Thinker
+    from unittest.mock import patch
+    # This role never uses a device. The fixed image ships torch_npu, which
+    # Transformers otherwise imports at module load even without mounted drivers.
+    # Restore the probes after importing; the separate training process is unaffected.
+    with patch('transformers.utils.is_torch_npu_available',return_value=False), \
+         patch('transformers.utils.import_utils.is_torch_npu_available',return_value=False):
+        from transformers import Qwen3OmniMoeProcessor,AutoConfig
+        from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerForConditionalGeneration as Thinker
     from cohort_capture import prepare_packet
     from capture_protocol import render_prompt
     from validate_npu import inputs_for
