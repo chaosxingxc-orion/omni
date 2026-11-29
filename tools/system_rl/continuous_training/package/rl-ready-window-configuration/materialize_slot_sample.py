@@ -4,7 +4,7 @@ from collections import Counter
 from pathlib import Path
 from s2_block_eval import seal,require,sha
 
-def materialize(cfg,screen,dest,visible):
+def materialize(cfg,screen,dest,visible,macro_policy=None):
     c=json.loads(cfg.read_bytes()); base=Path(c['logical']);root=Path(c['actual'])
     def get(ref):
         rel=Path(ref['path']).relative_to(base);require('..' not in rel.parts,'unsafe input')
@@ -39,17 +39,47 @@ def materialize(cfg,screen,dest,visible):
             inclusion_probability=inclusion,conditional_record_probability=q,random_output_position_probability=inclusion/n,
             probability_scope='frozen S2 measured stratum; random draw without replacement'))
         used[k]+=1;rem[k]-=1
+    layout={}
+    if macro_policy is not None:
+        from resident_input_admission import macro_order, source_draws
+        policy=json.loads(macro_policy.read_bytes())
+        width=ds['specification']['queries_per_cohort']
+        by_block={}
+        for j,i in enumerate(ix):
+            by_block.setdefault(i//c['block_size']*c['block_size'],[]).append((j,i))
+        lengths=[None]*n
+        expected_blocks={b['start']:b['sha256'] for b in hashes}
+        for lo,positions in by_block.items():
+            folder=screen/'blocks'/f'{lo:06}'
+            raw=(folder/'RESULT.json').read_bytes()
+            require(sha(raw)==expected_blocks[lo],'length block changed')
+            rows=json.loads(raw)['rows']
+            for j,i in positions:
+                row=rows[i-lo];reply=json.loads((folder/f'{i}.reply.json').read_bytes())
+                require(reply['row']==i==row['row'] and reply['http_status']==200 and
+                        reply['request_id']==row['request_id'] and
+                        sha(reply['response'].encode())==reply['response_sha256']==row['response_sha256'],
+                        'length evidence differs from measured record')
+                body=json.loads(reply['response'])
+                require(body['model']==c['model'],'length measured on different model')
+                lengths[j]=body['usage']['prompt_tokens']
+        order=macro_order(lengths,width,policy)
+        layout['source_macro_batches']=dict(schema='sealed-source-macro-batches-v1',width=width,
+                policy=policy,source_indices=ix,screen_prompt_tokens=lengths)
+        draws=[draws[j] for j in order]
+        source_draws(dict(draws=draws,**layout),a,width,policy['ranks'])
     dest.mkdir(parents=True,exist_ok=True);receipt=publish('SCREEN-SAMPLE.json',dict(a,blocks=hashes,config_sha256=rawcfg))
     sampling=dict(ds['sampling'],sample_count=n,seed=pol['seed'],purpose='train',measured_sample_ref=receipt)
     scope='measured_S2_TRAIN_stratified'
     pool=publish('NODE-POOL.json',dict(parent,population_scope=scope,sampling=sampling,candidate_count=ds['count'],population=n,
                                        candidate_dataset_ref=c['dataset'],measured_sample_ref=receipt))
     stats=dict(ds['statistics'],samples=n,recordings=len({recordings[i] for i in ix}),population_scope=scope,measured_sample_ref=receipt,counts=cnt)
-    selected=publish('SELECTED.json',dict(src,draws=draws,unique_records=n,statistics=stats))
+    selected=publish('SELECTED.json',dict(src,draws=draws,unique_records=n,statistics=stats,**layout))
     dataset=publish('DATASET.json',dict(ds,selected_ref=selected,screen_ref=pool,sampling=sampling,count=n,
                specification=dict(ds['specification'],sample_count=n),statistics=stats,measured_sample_ref=receipt,candidate_dataset_ref=c['dataset']))
     print(json.dumps(dict(dataset=dataset,counts=cnt,recordings=stats['recordings'])),flush=True)
 if __name__=='__main__':
     p=argparse.ArgumentParser()
     for k in ('config','screen','output','visible'):p.add_argument(k,type=Path)
-    a=p.parse_args();materialize(a.config,a.screen,a.output,a.visible)
+    p.add_argument('--macro-policy',type=Path,help='seal source macro batches before rollout')
+    a=p.parse_args();materialize(a.config,a.screen,a.output,a.visible,a.macro_policy)

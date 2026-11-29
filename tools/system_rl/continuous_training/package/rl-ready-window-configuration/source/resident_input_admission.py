@@ -3,6 +3,66 @@ import json
 from pathlib import Path
 
 
+def macro_order(lengths, width, policy):
+    """Pack the locked population once. The consumer only slices consecutive pages."""
+    import random
+    fields={'algorithm','seed','max_prompt_tokens','keep_prefix','ranks','full_macro_padded_tokens'}
+    if (set(policy) != fields or policy['algorithm'] != 'balanced_source_macro_v1' or
+            type(policy['seed']) is not int or type(width) is not int or width < 1 or
+            type(policy['max_prompt_tokens']) is not int or not lengths or
+            any(type(x) is not int or not 0 < x <= policy['max_prompt_tokens'] for x in lengths)):
+        raise ValueError('invalid macro source policy or prompt outside configured capacity')
+    prefix,world=policy['keep_prefix'],policy['ranks']
+    if type(prefix) is not int or not 0 <= prefix < len(lengths) or prefix % width:
+        raise ValueError('source prefix must end at a full macro boundary')
+    limits=policy['full_macro_padded_tokens']
+    if (type(world) is not int or world < 1 or width % world or not isinstance(limits,list)
+            or len(limits)!=2 or any(type(i) is not int for i in limits) or not 0 < limits[0] <= limits[1]):
+        raise ValueError('invalid macro geometry or source token budget')
+    ordered=sorted(range(prefix,len(lengths)),key=lambda i:(lengths[i],i))
+    count,tail=divmod(len(ordered),width)
+    # Keep the single partial page representative of the same length distribution.
+    tail_pos={(2*i+1)*len(ordered)//(2*tail) for i in range(tail)}
+    remainder=[v for i,v in enumerate(ordered) if i in tail_pos]
+    full=[v for i,v in enumerate(ordered) if i not in tail_pos]
+    lanes=width//world
+    packs=[full[i:i+lanes] for i in range(0,len(full),lanes)]
+    pages=[[] for _ in range(count)]
+    costs=[0]*count
+    # Place each length band across the entire population, assigning the most
+    # expensive rank pack to the lightest page. This is sealed before any update.
+    for band in reversed(range(world)):
+        for page,pack in zip(sorted(range(count),key=lambda j:(costs[j],j)),
+                             reversed(packs[band*count:(band+1)*count])):
+            pages[page].append(pack)
+            costs[page]+=lanes*max(lengths[i] for i in pack)
+    if any(not limits[0]<=c<=limits[1] for c in costs):
+        raise ValueError('whole macro page outside configured padded prompt token range')
+    rng=random.Random(policy['seed'])
+    for page in pages:
+        rng.shuffle(page)
+    rng.shuffle(pages)
+    return list(range(prefix))+[i for page in pages for row in zip(*page) for i in row]+remainder
+
+
+def source_draws(selection, proof, width, world):
+    """Authenticate the physical delivery permutation; audit probabilities in sampling order."""
+    rows = selection['draws']
+    plan = selection.get('source_macro_batches')
+    if plan is None:
+        return rows
+    if (plan['schema'] != 'sealed-source-macro-batches-v1' or plan['width'] != width or plan['policy']['ranks'] != world or
+            len(plan['screen_prompt_tokens']) != len(rows) or plan['source_indices'] != proof['indices']):
+        raise ValueError('source macro geometry or original population differs')
+    order = macro_order(plan['screen_prompt_tokens'], width, plan['policy'])
+    if [r['draw_index'] for r in rows] != order:
+        raise ValueError('source macro batch order differs')
+    original = sorted(rows, key=lambda r: r['draw_index'])
+    if [r['record_ref'] for r in original] != proof['sample_refs']:
+        raise ValueError('source macro sample identity differs')
+    return original
+
+
 def admission_input(cfg):
     g=cfg['generation']
     name=g.get('rollout_backend')
@@ -28,15 +88,16 @@ def validate(spec, read, pin):
     if node=='S2':
         proof=read(ds['measured_sample_ref']) if ds.get('measured_sample_ref') else {}
         counts=proof.get('counts',{}); weights=proof.get('policy',{}).get('weights',{})
+        original=source_draws(selection,proof,groups,len(spec['devices'])) if proof else []
         if (not proof or proof['candidate']!=ds['candidate_dataset_ref'] or proof['source']!=ds['phase_frozen_upstream_ref']
                 or set(counts)!=set(weights) or set(counts)!={'hard','easy'} or sum(counts.values())!=ds['count']
                 or any(counts[k]*sum(weights.values())!=ds['count']*weights[k] for k in weights)
-                or proof['sample_refs']!=[r['record_ref'] for r in selection['draws']]):
+                or proof['sample_refs']!=[r['record_ref'] for r in original]):
             raise ValueError('formal S2 training requires measured hard/easy selection')
         # Check the publisher/loader contract once, before allocating the actor.
         from collections import Counter
         used=Counter(); population=proof['population']; size=ds['count']
-        for j,row in enumerate(selection['draws']):
+        for j,row in enumerate(original):
             k=row['cell']['outcome']
             if k not in counts or used[k]>=counts[k] or counts[k]>population[k]:
                 raise ValueError('invalid measured slot stratum')
