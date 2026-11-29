@@ -25,20 +25,30 @@
     "distinct_recordings_per_full_package": 128,
     "packages_per_policy_release": 8,
     "final_generation": "commit_sealed_remainder",
-    "allow_cross_generation_gradient_accumulation": false
+    "allow_cross_generation_gradient_accumulation": false,
+    "publish_unit": "one_sealed_package",
+    "publish_after": "package_archive_receipt",
+    "generation_seal_is_consumer_gate": false,
+    "max_inflight_production_batches": 2
   },
   "consume": {
     "order": "sealed_roster_ordinal",
     "prefetch_packages": 2,
+    "out_of_order_package_action": "register_and_prefetch_only",
     "lag_generations_allowed_for_fresh_production": 0,
     "historical_samples": "offline_only_with_provenance",
     "training_target_anchor": "frozen_for_generation",
-    "recovery_checkpoint_every_packages": 8
+    "recovery_checkpoint_every_packages": 8,
+    "start_when": "next_contiguous_ordinal_package_ready",
+    "admission_receipt_policy": "reuse_if_package_and_consumer_contract_match"
   },
   "notifications": {
     "delivery": "at_least_once",
     "inbox_ack": "after_local_durable_registration",
-    "partition_key": ["run", "stream"],
+    "partition_key": [
+      "run",
+      "stream"
+    ],
     "package_channel": "trajectory_ready",
     "release_channel": "actor_release",
     "receipt_channel": "actor_applied"
@@ -56,5 +66,31 @@
     "expected_parent": "last_applied_policy",
     "cache_action": "drain_invalidate_reload_confirm",
     "required_receipts": "all_admitted_active_replicas"
+  },
+  "verification": {
+    "producer_semantic_validation": "single_pass_while_writing",
+    "content_digest": "same_pass_as_producer_validation",
+    "archive_integrity": "stream_digest_during_copy_then_durable_receipt",
+    "destination_full_rescan_after_copy": false,
+    "consumer_admission": "receipt_lookup_and_identity_match",
+    "reuse_admission_by": [
+      "content_digest",
+      "consumer_contract_digest",
+      "validator_version"
+    ],
+    "per_delivery_binding": ["logical_slot", "manifest_digest", "expected_policy", "publisher_identity"],
+    "receipt_on_first_use": "inherit_covered_claims_validate_only_missing_claims",
+    "consumer_full_rescan_on_receipt_hit": false,
+    "revalidate_only_if": [
+      "content_digest_changed",
+      "consumer_contract_changed_for_affected_semantics",
+      "validator_rules_changed_for_affected_semantics",
+      "digest_or_receipt_conflict",
+      "immutability_or_integrity_failure"
+    ],
+    "acceptance_on_receipt_hit": {
+      "extra_full_package_scans": 0,
+      "extra_payload_bytes_read_for_validation": 0
+    }
   }
 }

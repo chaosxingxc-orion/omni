@@ -8,7 +8,7 @@
 
 [节点最优、系统可达上界与批量离线训练包](global-and-batch.md)。
 
-[训练工程设计：逐包供给、每 N 包提交与热切 LoRA](producer-consumer.md)。
+[训练工程设计：单包就绪即消费、N 包同步 LoRA，并按摘要回执互认封存数据](producer-consumer.md)。
 
 ## 1. 先定业务效用，再定学习信号
 
