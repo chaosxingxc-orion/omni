@@ -33,6 +33,25 @@ def checked(ref):
 
 
 def validate(spec):
+    if 'adapter_rank_delta_ref' in spec:
+        delta=json.loads(checked(spec['adapter_rank_delta_ref']).read_text())
+        require(set(delta)=={'schema','parent_spec_ref','adapter_rank','changes'} and
+                delta['schema']=='omni-family-adapter-rank-v1' and type(delta['adapter_rank']) is int
+                and delta['adapter_rank']>0,'invalid adapter rank successor')
+        parent=json.loads(checked(delta['parent_spec_ref']).read_text())
+        require('adapter_rank_delta_ref' not in parent and set(delta['changes'])==
+                {'projection_family_runtime.py','family_runtime.py'},'rank-only successor required')
+        config,sources=validate(parent)
+        proposed=dict(parent['sources'])
+        for name,row in delta['changes'].items():
+            require(set(row)=={'parent_ref','result_ref'} and row['parent_ref']==proposed[name],
+                    'rank successor parent source mismatch')
+            sources[name]=checked(row['result_ref'])
+            require(sources[name].name==name,'rank successor module name mismatch')
+            proposed[name]=row['result_ref']
+        require(dict(parent,sources=proposed,adapter_rank_delta_ref=spec['adapter_rank_delta_ref'])==spec,
+                'rank successor changed unrelated precision settings')
+        return dict(config,adapter_rank=delta['adapter_rank']),sources
     require(set(spec)-{'arithmetic_delta_ref','efficiency_delta_ref','audio_repair_ref','original_operator_control'}=={'schema','source_seal_ref','config_ref','sources','mode','audio_policy'},'explicit family release fields')
     require(spec['schema']==SCHEMA and spec['mode']=='diagnostic_candidate',
             'persistent full-model numerical acceptance still required')
@@ -185,6 +204,8 @@ def install(worker,spec):
             config_sha256=spec['config_ref']['sha256'],audio_policy=spec['audio_policy'],
             single_prefill_restriction=False,production_acceptance=False,training_admission=False)
         if 'arithmetic_delta_ref' in spec:receipt['arithmetic_delta_ref']=spec['arithmetic_delta_ref']
+        if 'adapter_rank_delta_ref' in spec:
+            receipt.update(adapter_rank_delta_ref=spec['adapter_rank_delta_ref'],adapter_rank=config['adapter_rank'])
         for option in ('efficiency_delta_ref','original_operator_control'):
             if option in spec:receipt[option]=spec[option]
         if audio_audit is not None:receipt['audio_repair_ref']=spec['audio_repair_ref']

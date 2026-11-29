@@ -7,6 +7,7 @@ import contextvars
 import hashlib
 import inspect
 import json
+import math
 from pathlib import Path
 import types
 from io_utils import MODEL, canonical, digest, doc, pin, require, save, storage
@@ -17,6 +18,38 @@ CURRENT = contextvars.ContextVar('omni_iteration_request', default=None)
 
 async def awaited(value):
     return await value if inspect.isawaitable(value) else value
+
+
+def family_adapter_geometry(spec):
+    """Resolve the same sealed rank and scale used by the TP4 projection code."""
+    if spec.get('schema') != 'omni-persistent-family-precision-v1':
+        return None
+    from family_precision import validate
+    config, _ = validate(spec)
+    scales = config['adapter_scales']
+    require(len(scales) == 1 and type(scales[0]) in (int, float)
+            and math.isfinite(scales[0]) and scales[0] > 0, 'EXPECTED_ONE_SEALED_LORA_SCALE')
+    return config.get('adapter_rank', 8), scales[0]
+
+
+def check_adapter_geometry(policy, geometry):
+    """Check the published PEFT metadata before loading or unloading an adapter."""
+    if geometry is None or policy['kind'] == 'base':
+        return
+    rank, scale = geometry
+    assets = policy['assets']
+    metadata = [a for a in assets if Path(a['path']).name == 'adapter_config.json']
+    weights = [a for a in assets if Path(a['path']).name == 'adapter_model.safetensors']
+    require(len(metadata) == len(weights) == 1 and
+            Path(metadata[0]['path']).parent == Path(weights[0]['path']).parent,
+            'SEALED_ADAPTER_CONFIG_REQUIRED_NEXT_TO_WEIGHTS')
+    cfg = doc(metadata[0])
+    require(type(cfg['r']) is int and cfg['r'] == rank, 'SEALED_ADAPTER_RANK_MISMATCH')
+    require(not any(cfg.get(k) for k in ('rank_pattern', 'alpha_pattern', 'use_rslora', 'use_dora', 'use_qalora')),
+            'SEALED_PROJECTION_REQUIRES_UNIFORM_ALPHA_OVER_RANK')
+    alpha = cfg['lora_alpha']
+    require(type(alpha) in (int, float) and math.isfinite(alpha) and alpha > 0 and alpha / rank == scale,
+            f'SEALED_ADAPTER_SCALE_MISMATCH: rank={rank}, alpha={alpha}, expected_scale={scale}')
 
 
 class ServiceOverlay:
@@ -30,6 +63,7 @@ class ServiceOverlay:
         self.endpoint, self.service_identity = endpoint, service_identity
         self.owner_check, self.fixture = owner_check, fixture
         self.active = None
+        self.adapter_geometry = None
         self.calls = {}
         self._bind()
 
@@ -126,6 +160,7 @@ class ServiceOverlay:
             self.activation_ref=save(self.root/'ACTIVATION.json',self.active)
             return self.activation_ref
         weights = next(a for a in policy['assets'] if Path(a['path']).name == 'adapter_model.safetensors')
+        check_adapter_geometry(policy, self.adapter_geometry)
         # Verify the actual bytes before loading; no copy of a live directory.
         require(pin(weights['path']) == weights, 'CLOSED_ADAPTER_BYTES')
         alias = policy['artifact_version']
@@ -150,7 +185,6 @@ class ServiceOverlay:
 
     async def replace_checkpoint(self, successor, profile, precision):
         """Called under the original owner guard and serialized generation boundary."""
-        from vllm.entrypoints.serve.lora.protocol import UnloadLoRAAdapterRequest
         from publication import validate_publication
         self.owner_check()
         old=self.active
@@ -159,6 +193,8 @@ class ServiceOverlay:
         published=validate_publication(new['publication_ref'])
         require(new['artifact_version']!=old['alias'] and published['assets']==new['assets']
                 and published['status']=='candidate_for_updated_parity','invalid successor')
+        check_adapter_geometry(new, self.adapter_geometry)
+        from vllm.entrypoints.serve.lora.protocol import UnloadLoRAAdapterRequest
         root=self.root
         ids=await self.engine.list_loras()
         save(root/'SWITCH-INVENTORY.json',dict(engine_type=type(ids).__name__,engine_ids=sorted(ids),api_ids={k:v.lora_int_id for k,v in self.models.lora_requests.items()}))

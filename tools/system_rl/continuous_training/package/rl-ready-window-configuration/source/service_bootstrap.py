@@ -135,6 +135,13 @@ def main():
     if local:
         from local_activation import prepare, owner_check, install_precision
         prepare(local, overlay_root)
+    geometry=None
+    if config['named_rpc_overlay'].get('precision_ref'):
+        from service_overlay import family_adapter_geometry, check_adapter_geometry
+        precision_spec=doc(config['named_rpc_overlay']['precision_ref'])
+        geometry=family_adapter_geometry(precision_spec)
+        check_adapter_geometry(doc(config['policy_ref']), geometry)
+    if local:
         if check_only:
             # Ascend API CLI imports Triton, which queries the SoC. The
             # device-free check validates the closed inputs; the real server
@@ -143,7 +150,8 @@ def main():
             from publication import validate_publication
             import importlib.util
             require(importlib.util.find_spec('acl') is not None,'CANN Python bindings missing from image environment')
-            validate(doc(config['named_rpc_overlay']['precision_ref']))
+            if geometry is None:
+                validate(doc(config['named_rpc_overlay']['precision_ref']))
             policy=doc(config['policy_ref'])
             if policy['kind']=='branch_initial':
                 from initial_policy import validate_initial
@@ -176,7 +184,8 @@ def main():
         return result if not inspect.isawaitable(result) else None
 
     Middleware=policy_middleware(config,handles,ServiceOverlay,local,inbox,release,control,
-        owner_check if local else None,install_precision if local else None)
+        owner_check if local else None,install_precision if local else None,
+        adapter_geometry=geometry)
 
     def build(*args,**kwargs):
         return build_with_overlay(original_build,Middleware,*args,**kwargs)
@@ -192,7 +201,8 @@ def main():
     uvloop.run(api_server.run_server(parsed))
 
 
-def policy_middleware(config,handles,ServiceOverlay,local,inbox,release,control,owner_check,install_precision):
+def policy_middleware(config,handles,ServiceOverlay,local,inbox,release,control,owner_check,install_precision,
+                      *,adapter_geometry=None):
     """Bind one admission lock and drain counter to the original serving app."""
     class Middleware:
         def __init__(self,app):
@@ -233,6 +243,7 @@ def policy_middleware(config,handles,ServiceOverlay,local,inbox,release,control,
                     pending=ServiceOverlay(self.app,**handles,output_root=config['overlay_root'],
                         endpoint=config['endpoint'],service_identity=config['service_identity'],
                         owner_check=(lambda:owner_check(local)) if local else lambda:check_window(config['execution_ref']))
+                    pending.adapter_geometry=adapter_geometry
                     if local:
                         pending.expected_base_model_path=local['model']
                         pending.bounded_candidate=local['bounded_candidate']
