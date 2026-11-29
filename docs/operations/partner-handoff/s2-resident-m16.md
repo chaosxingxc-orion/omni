@@ -11,3 +11,5 @@ S2 在冻结 S1 提供的 TRAIN 输入上训练。20,150 条录音共产生 21,3
 冻结 S2 实测 21,358 / 21,358 个分支：难例 5,881、简单例 15,477。无放回封存 5,880 难 + 1,470 易 = 7,350 个不同分支，覆盖 7,208 条不同 TRAIN 录音，精确 80:20。训练容器预检实读封存数据、准备首窗，整轮 230 窗。
 
 The first measured window passed same-action alignment (maximum absolute difference 0) but stopped before the first update: the training consumer required both factors of the sampling probability. The materializer now records both and admission checks the full list once. All 7,350 branch identities and their order match the previous release; screening was not repeated.
+
+2026-11-29｜S2 八卡共卡作业连续完成三步真实优化器更新，global loss 0.357148 / 0.830117 / 0.437222，梯度范数 13.25082 / 10.39952 / 9.92486。累计 96 个分支、384 条轨迹、3,058 个动作；每步八卡回执和可恢复 checkpoint 均通过核对。第 2、3 步分别为 1,018.0 和 683.2 秒，其中采样占 642.0 和 293.6 秒。第四窗已使用第三步更新后的 LoRA 生成真实动作，三步启动验收通过，原作业继续后台训练。

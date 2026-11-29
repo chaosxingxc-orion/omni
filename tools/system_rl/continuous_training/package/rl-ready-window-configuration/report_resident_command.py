@@ -8,7 +8,34 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def observe(hot, sequence):
+def decode_waves(paths, intent, ranks, siblings):
+    """Full waves of the resident single-prompt-per-rank sampler. Never export tokens."""
+    last = intent.stat().st_mtime_ns
+    waves = []
+    for start in range(0, len(paths), ranks):
+        wave = paths[start:start+ranks]
+        if len(wave) != ranks or not all(p.is_file() for p in wave):
+            break  # partial tail uses donor ranks; avoid a misleading capacity estimate
+        lengths = []
+        for p in wave:
+            group = read(p)['episodes']
+            if len(group) != siblings or any(len(e['calls']) != 1 for e in group):
+                raise ValueError('unexpected rollout group geometry')
+            lengths.extend(len(e['calls'][0]['token_ids']) for e in group)
+        if min(lengths) < 1:
+            raise ValueError('empty sampled action')
+        stop = max(p.stat().st_mtime_ns for p in wave)
+        if stop < last:
+            raise ValueError('wave completion time reversed')
+        waves.append(dict(wave=len(waves)+1, seconds=(stop-last)/1e9,
+                          max_actions=max(lengths), action_tokens=sum(lengths),
+                          effective_decode_rows=sum(lengths)-len(lengths),
+                          scheduled_decode_rows=len(lengths)*(max(lengths)-1)))
+        last = stop
+    return waves
+
+
+def observe(hot, sequence, *, with_decode_waves=False):
     exchange=hot/'resident'
     owner=read(exchange/'OWNER.json')
     root=exchange/'results'/f'{sequence:06d}'
@@ -55,6 +82,9 @@ def observe(hot, sequence):
         add('all_generated',generated)
         add('rollout_closed',[cohort/'GENERATION-INVENTORY.json'])
         rollout=dict(generated_recordings=len(present),planned_recordings=len(generated))
+        if with_decode_waves and reservation.is_file():
+            rollout['completed_full_waves'] = decode_waves(
+                generated, reservation, len(owner['objects']), cfg['generation']['episodes_per_recording'])
     add('command',[command_path])
     folder=root/cfg['generation']['runtime']['cohort_dir']
     batch=list(folder.glob('REFERENCE-BATCH-*.json'))
@@ -98,4 +128,5 @@ def observe(hot, sequence):
 if __name__=='__main__':
     p=argparse.ArgumentParser()
     p.add_argument('--hot',type=Path,required=True);p.add_argument('--sequence',type=int,required=True)
-    a=p.parse_args();print(json.dumps(observe(a.hot,a.sequence),indent=2))
+    p.add_argument('--decode-waves', action='store_true', help='read token counts for full resident rollout waves')
+    a=p.parse_args();print(json.dumps(observe(a.hot,a.sequence,with_decode_waves=a.decode_waves),indent=2))
