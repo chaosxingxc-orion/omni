@@ -1,0 +1,42 @@
+{
+  "schema": "finite-experiment-v1",
+  "producer_plan": {
+    "schema": "finite-capture-plan-v1",
+    "capture_sessions": "${RESERVED_CAPTURE_SESSIONS}",
+    "policy_ref": "${SERVING_POLICY_REF}",
+    "bindings_ref": "${RESERVED_GROUP_BINDINGS_REF}",
+    "roster_ref": "${TRAIN_ROSTER_REF}",
+    "objective_ref": "${OBJECTIVE_REF}",
+    "profile_ref": "${REWARD_PROFILE_REF}",
+    "settings_ref": "${FLOW_SETTINGS_REF}",
+    "environment_ref": "${HARNESS_ENVIRONMENT_REF}",
+    "upstream_ref": "${UPSTREAM_VECTOR_REF}",
+    "output_root": "${PRODUCER_PLAN_DIRECTORY}",
+    "budget_bytes": "${PLAN_STORAGE_BUDGET_BYTES}",
+    "actor_geometry": "${ACTOR_GEOMETRY}",
+    "nodes": "${TARGET_NODES}",
+    "run": "${RUN_ID}",
+    "stream": "${STREAM_ID}",
+    "validator": "${VALIDATOR_VERSION}",
+    "publisher": "${PRODUCER_ID}",
+    "fence": "${PRODUCER_FENCE}",
+    "tail": "${FINITE_TAIL}"
+  },
+  "consumer": {
+    "schema": "finite-producer-kit-v1",
+    "source": "${PRODUCER_PLAN_DIRECTORY}",
+    "destination": "${LOCAL_KIT_DIRECTORY}",
+    "deployment": "${TRAINER_BINDINGS}",
+    "kit_reserve_bytes": 16777216,
+    "owner": "${ACTOR_LIFETIME}",
+    "documents": {
+      "objective": "objective.example.json",
+      "profile": "reward_profile.json",
+      "settings": "producer-consumer.example.json"
+    },
+    "phase": "${CURRICULUM_PHASE_ID}",
+    "curriculum_phase": "${CURRICULUM_PHASE}",
+    "archive_root": "${ADMITTED_PACKAGE_ARCHIVE}",
+    "tail": "${FINITE_TAIL}"
+  }
+}

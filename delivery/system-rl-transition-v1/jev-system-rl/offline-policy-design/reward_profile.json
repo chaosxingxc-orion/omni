@@ -1,0 +1,95 @@
+{
+  "schema": "omni-train-reward-profile-v1",
+  "tasks": {
+    "P": {
+      "reward": {
+        "rank": 1.0
+      },
+      "rank_by_position": [
+        1.0,
+        0.75,
+        0.5
+      ],
+      "guards": [
+        "coverage"
+      ]
+    },
+    "S1": {
+      "reward": {
+        "primary": 0.25,
+        "exact": 0.75
+      },
+      "f_beta": 2.0,
+      "guards": [
+        "positive_recall",
+        "empty_correct"
+      ],
+      "trainable_calls": [
+        "S1"
+      ],
+      "required_descendants": []
+    },
+    "S2": {
+      "reward": {
+        "primary": 1.0,
+        "exact": 0.0
+      },
+      "f_beta": 1.0,
+      "guards": [
+        "positive_recall",
+        "empty_correct"
+      ]
+    },
+    "D": {
+      "reward": {
+        "system_terminal": 1.0
+      },
+      "local_auxiliary": 0.0,
+      "gradient_nodes": [
+        "D"
+      ]
+    },
+    "system": {
+      "reward": {
+        "system_terminal": 1.0
+      },
+      "local_auxiliary": 0.0,
+      "credit": "joint_leaf_log_probability_conditional_on_actual_parents"
+    }
+  },
+  "loss_mix": {
+    "policy_target_kl": 1.0,
+    "anchor_replay_kl": 0.0
+  },
+  "loss_compute_backend": "cpu_fp64",
+  "panel": {
+    "seed": "train-credit-v1",
+    "buckets": 5,
+    "check_bucket": 0,
+    "primary_fraction_grid": [
+      1.0,
+      0.75,
+      0.5,
+      0.25,
+      0.0
+    ],
+    "near_tie_relative": 0.01,
+    "anchor_mix_ablation": [
+      0.0,
+      0.1,
+      0.25
+    ],
+    "duplicate_mass_atol": 1e-07,
+    "train_sources": [
+      "train.jsonl",
+      "train_synthetic.jsonl"
+    ],
+    "accepted_stop_ids": [
+      151645
+    ]
+  },
+  "model_inputs": {
+    "serving_model": "qwen3-omni-30b-a3b-instruct",
+    "feature_bins": 128
+  }
+}

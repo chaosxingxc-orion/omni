@@ -1,0 +1,20 @@
+{
+  "schema": "finite-historical-kit-v1",
+  "source": "${SEALED_DIAGNOSTIC_DIRECTORY}",
+  "destination": "${LOCAL_KIT_DIRECTORY}",
+  "diagnostic_sha256": "${SEALED_DIAGNOSTIC_SHA256}",
+  "deployment": "${TRAINER_BINDINGS}",
+  "kit_reserve_bytes": 16777216,
+  "owner": "${ACTOR_LIFETIME}",
+  "documents": {
+    "objective": "objective.example.json",
+    "profile": "reward_profile.json",
+    "settings": "producer-consumer.example.json"
+  },
+  "phase": "p-diagnostic",
+  "curriculum_phase": {
+    "id": "p-diagnostic",
+    "nodes": ["P"],
+    "node_loss_weights": {"P": 1.0}
+  }
+}
