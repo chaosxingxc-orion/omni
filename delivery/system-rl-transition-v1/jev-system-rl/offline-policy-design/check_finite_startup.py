@@ -39,7 +39,7 @@ def inspect(config, count, producer_boot):
         obs=read(observation);manifest=read(flow.index(archive,'ready',n));key={k:manifest[k] for k in ('content','contract','validator')}
         manifest_id=identity(manifest)
         check(obs['manifest']==manifest_id and read(flow.index(run,'inbox',n))==dict(manifest=manifest_id,key=key)
-              and read(archive/'verified'/(manifest['content']+'.json'))==dict(content=manifest['content'],bytes=manifest['bytes']),
+              and read(flow.archive_proof(archive,n,manifest))==dict(content=manifest['content'],bytes=manifest['bytes']),
               'observed optimizer receipt is not tied to the verified package')
         updated=obs['optimizer_updated'];cursor.advance(manifest,updated);attempted+=1
         objective=obs['objective'];loss=objective['components']['total']

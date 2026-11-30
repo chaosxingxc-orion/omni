@@ -8,11 +8,20 @@ import hashlib
 import json
 import os
 import pathlib
+import sys
 import time
 import uuid
 from pathlib import Path
-from dependencies import require,sha,HERE
+from dependencies import require,sha,HERE,JEV
 from run_package import pin,read,write
+
+
+def finite_runtime_paths():
+    candidates=(HERE.parent/'offline-policy-design',HERE.parents[1]/'offline-policy-design')
+    flow_dir=next((path for path in candidates if (path/'package_flow.py').is_file()),None)
+    require(flow_dir is not None,'finite package runtime is missing from the archive release')
+    for path in (flow_dir,JEV/'src'):
+        if str(path) not in sys.path:sys.path.insert(0,str(path))
 
 
 def trigger(config,directory,plan):
@@ -102,6 +111,68 @@ def install_object(source,target,row,h,*,room,digest,syncdir):
             syncdir(target.parent)
 
 
+def retire_finite_queue(config,plan,graph,complete_ref,objects,*,read_ref=read):
+    """Run only after the existing archive client committed and verified the full backup."""
+    import fcntl
+    from package_flow import Flow
+    spec=config['archive'];q=spec['finite_queue'];task=plan['job']['task']['finite_boundary']
+    flow=Flow(read_ref(q['generation_ref']))
+    check_root=Path(spec['root'])/'archives/finite-packages'
+    require(flow.g['run']==task['run']==config['run_id'] and spec['full_checkpoint'] is True
+            and flow.g.get('queue_retention')=='after_archived_checkpoint'
+            and check_root.is_dir() and check_root==check_root.resolve(),'unbound finite queue retention')
+    from stream_cursor import StreamCursor
+    from finite_groups import identity
+    returned=graph['files']['RETURN.json']
+    require(returned['sha256']==graph['closure']['return_sha256'],'wrong finite archive return')
+    def from_archive(ref):
+        require(ref in graph['files'].values() and graph['objects'][ref['sha256']]['bytes']==ref['bytes'],
+                'checkpoint metadata is not part of this archive')
+        # The archiver has already verified all of these objects.
+        return read_ref(dict(ref,path=str(objects/'objects'/ref['sha256'])))
+    ret=from_archive(returned);ck=from_archive(ret['checkpoint_ref']);clock=ck['clock']
+    closed_ref=next(ref for ref in graph['files'].values() if ref['path']==graph['closure']['closed_path'])
+    closed=from_archive(closed_ref)
+    settings=read_ref(q['settings_ref'])
+    cursor=StreamCursor(flow,settings,tail=q['tail'],clock=clock)
+    sequence=task['sequence']
+    require(ret['schema']=='finite-package-return-v1' and ret['full_checkpoint'] is True
+            and ret['generation']==clock['generation']==flow.key and ret['clock']==clock
+            and ck['contract']['generation']==flow.key and ck['contract']['purpose']=='fresh_generation'
+            and ck['kind']==ck['storage_mode']=='lora_training_state' and ck['recoverable'] is True
+            and ck['step']==clock['successful_optimizer_steps']>0
+            and clock['through']>=0 and sequence==cursor.first+clock['through']
+            and closed['schema']=='formal-resident-command-v1' and closed['immutable'] is True
+            and closed['run_id']==task['run'] and closed['source_boot']==plan['job']['source_boot']
+            and closed['sequence']==sequence and closed['clock']==clock
+            and closed['return_ref']==returned and closed['checkpoint']==ret['checkpoint_ref']
+            and closed['contract']==identity(ck['contract']),
+            'archive does not cover this exact finite queue checkpoint')
+    checkpoint_path=Path(ret['checkpoint_ref']['path'])
+    members={ref['path']:ref for ref in graph['files'].values()}
+    ranks=ck['ranks'];world=flow.g['actor_geometry']['world']
+    require(checkpoint_path==Path(closed_ref['path']).parent/f"step-{ck['step']}"/'COMMITTED.json'
+            and {'scheduler','training_lineage','source_identity','base_identity'}<=ck.keys()
+            and ck['world_size']==world==8 and [row['rank'] for row in ranks]==list(range(world)),
+            'archive lacks the exact recovery metadata')
+    require({'lora_adapter/adapter_model.safetensors','lora_adapter/adapter_config.json'}<=ranks[0]['files'].keys()
+            and all({f'jev-master-rank-{rank}.pt',f'replay-rng-rank-{rank}.pt'}<=row['files'].keys()
+                    for rank,row in enumerate(ranks)), 'archive lacks the optimizer, RNG or adapter state')
+    for row in ranks:
+        for name,digest in row['files'].items():
+            member=Path(name)
+            require(not member.is_absolute() and '..' not in member.parts and
+                    members.get(str(checkpoint_path.parent/member),{}).get('sha256')==digest,
+                    'archive lacks a checkpoint shard')
+    lock_path=Path(q['guard'])
+    from storage import storage
+    storage.check_paths({'finite_queue_guard':lock_path.parent},min_free_fraction=0.0)
+    require(lock_path==lock_path.resolve() and lock_path.is_file(),'finite queue cleanup guard is absent')
+    with lock_path.open('rb') as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX)
+        return flow.retire_prefix(check_root,clock,complete_ref)
+
+
 def archive_transport(config,directory,plan):
     """Original accepted independent client, one permanent full object per hash.
 
@@ -111,6 +182,12 @@ def archive_transport(config,directory,plan):
     from checkpoint_inventory import validate_manifest,object_path,digest
     from transport import pull_stream,unpack_closed,restore_locations
     spec=config['archive'];directory=Path(directory);state=directory/'archive'
+    queue=spec.get('finite_queue')
+    if queue is not None:
+        finite_runtime_paths()
+        require('finite_boundary' in plan['job']['task'] and
+                type(queue.get('archive_min_free_bytes')) is int and queue['archive_min_free_bytes']>0,
+                'finite queue requires a configured absolute archive reserve')
     permanent=Path(spec['root']);run_id=config['run_id']
     require(permanent.is_absolute(),'explicit permanent archive root required')
     require(run_id and Path(run_id).name==run_id and run_id not in ('.','..'),'archive run identifier')
@@ -125,6 +202,9 @@ def archive_transport(config,directory,plan):
     with (state/'archive.guard').open('ab') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         def room(path,incoming):
+            if queue is not None:
+                from package_flow import archive_headroom
+                return archive_headroom(path,incoming,min_free_bytes=queue['archive_min_free_bytes'])
             st=os.statvfs(path)
             require(st.f_blocks>0 and st.f_files>0 and st.f_favail>=0 and st.f_favail/st.f_files>=.05
                     and st.f_bavail*st.f_frsize>=max(20*1024**3,.1*st.f_blocks*st.f_frsize)+incoming,
@@ -138,6 +218,17 @@ def archive_transport(config,directory,plan):
         value=dict(task_identity=plan['task_identity'],source_boot=source_boot,run_id=run_id,
             source_target=plan['target'],source_commit='source-pins:'+sha(HERE/'SOURCE-PINS.json'),
             full_checkpoint=spec['full_checkpoint'],client_source_ref=spec['client_source_ref'],acceptance_ref=spec['acceptance_ref'])
+        if queue is not None:value['finite_queue']=queue
+        def finish(graph):
+            complete_ref=pin(completed)
+            write(state/'ARCHIVE-VERIFIED.json',dict(complete_ref=complete_ref,source_removed=False))
+            if queue is not None:
+                marker=state/'QUEUE-RETIRED.json'
+                if not marker.exists():
+                    reclaimed=retire_finite_queue(config,plan,graph,complete_ref,objects)
+                    write(marker,dict(complete_ref=complete_ref,reclaimed_bytes=reclaimed))
+                require(read(marker)['complete_ref']==complete_ref,'retirement receipt refers to a different checkpoint')
+            return complete_ref
         write(state/'ARCHIVE-INTENT.json',value)
         if completed.exists():
             record=read(completed);require(record['intent']==value,'archive completed identity differs')
@@ -146,8 +237,7 @@ def archive_transport(config,directory,plan):
             for h,row in manifest['objects'].items():
                 target=object_path(objects,h)
                 require(target.is_file() and target.stat().st_size==row['bytes'] and digest(target)==h,'permanent object lost/corrupt; keep source')
-            write(state/'ARCHIVE-VERIFIED.json',dict(complete_ref=pin(completed),source_removed=False))
-            return pin(completed)
+            return finish(manifest)
         verified=directory/'returned'
         if not (verified/'WIRE-MANIFEST.json').is_file():
             cache=spec.get('checkpoint_cache_root',config.get('checkpoint_cache_root',str(Path(config['output_root'])/'checkpoint-inventory')))
@@ -194,17 +284,133 @@ def archive_transport(config,directory,plan):
             watermark=manifest['closure']['return_sha256'],client_boot=boot,source_authority_preserved=True,source_removed=False,
             independent_file_and_parent_fsync=True,local_cache_is_permanent_backup=False)
         p['commitfile'](completed,p['encode'](record))
-        write(state/'ARCHIVE-VERIFIED.json',dict(complete_ref=pin(completed),source_removed=False))
-        return pin(completed)
+        return finish(graph)
+
+
+def bind_finite_queue(config,experiment,generation_ref):
+    from package_flow import Flow
+    roles=experiment['roles'];flow=Flow(read(generation_ref))
+    require(experiment['schema']=='finite-experiment-v1' and
+            flow.g['run']==experiment['producer_plan']['run']==config['run_id'] and
+            Path(roles['archive']['archive_root'])==Path(config['archive']['root'])/'archives/finite-packages',
+            'checkpoint archive and finite experiment differ')
+    config=dict(config,archive=dict(config['archive']))
+    config['archive']['finite_queue']=dict(generation_ref=generation_ref,settings_ref=roles['settings_ref'],
+        tail=experiment['consumer']['tail'],archive_min_free_bytes=roles['archive_min_free_bytes'],
+        guard=roles['archive']['retention_guard'])
+    return config,flow
+
+
+def watch_finite(experiment,provenance,directory):
+    """Pull only configured boundaries from the original resident owner."""
+    import fcntl
+    import re
+    import shlex
+    import subprocess
+    from finite_closed_pull import ensure_registration
+    from package_flow import archive_headroom
+    from package_roles import require_local
+    from stream_cursor import StreamCursor
+    roles=experiment['roles'];archive=roles['archive'];checkpoint=archive['checkpoint']
+    client=read(archive['client_ref']);destination=Path(archive['archive_root'])
+    require(destination==Path(client['root'])/'archives/finite-packages' and destination==destination.resolve(),
+            'wrong finite archive destination')
+    archive_headroom(destination if destination.is_dir() else destination.parent,
+                      archive['archive_workload_bytes'],min_free_bytes=roles['archive_min_free_bytes'])
+    require(archive['boot_id']==current_boot(),'finite watcher is not on the configured archive client')
+    hot=Path(archive['hot'])
+    require_local(hot,archive['budget_bytes'])
+    require(directory==directory.resolve() and directory!=hot and directory.is_relative_to(hot),
+            'checkpoint watcher must use the admitted local archive directory')
+    root=Path(roles['registration_root'])
+    ensure_registration(experiment,provenance,root)
+    from finite_groups import identity
+    generation_ref=pin(root/'GENERATION.json');registered=read(root/'REGISTERED.json')
+    require(registered['plan']==identity(experiment['producer_plan']) and
+            registered['generation']==identity(read(generation_ref)) and registered['provenance']==provenance,
+            'checkpoint watcher generation must match the original registration')
+    deployment=experiment['consumer']['deployment'];target=Path(deployment['bundle'])
+    source_boot=deployment['boot_id'];run_id=experiment['producer_plan']['run']
+    host=checkpoint['host']
+    require(host=='npu' and source_boot!=current_boot() and target.is_absolute() and '..' not in target.parts
+            and re.fullmatch(r'[a-z0-9][a-z0-9.-]+',target.name),'wrong checkpoint owner binding')
+    config=dict(run_id=run_id,output_root=str(directory),
+                archive=dict(client,full_checkpoint=True,local_staging_bytes=checkpoint['local_staging_bytes'],
+                             max_bytes=checkpoint['max_bytes'],timeout_seconds=checkpoint['timeout_seconds'],
+                             checkpoint_cache_root=str(directory/'inventory')))
+    config,flow=bind_finite_queue(config,experiment,generation_ref)
+    cursor=StreamCursor(flow,read(roles['settings_ref']),tail=experiment['consumer']['tail'])
+    require(flow.g.get('queue_retention')=='after_archived_checkpoint','retirement is not configured for this generation')
+    guard=Path(archive['retention_guard'])
+    require(guard==guard.resolve() and guard.is_file() and guard.is_relative_to(hot)
+            and guard!=Path(archive['guard']),'retention requires its own provisioned local guard')
+    deadline=archive['deadline_epoch'];poll=checkpoint['poll_seconds']
+    require(poll>0 and checkpoint['timeout_seconds']>0 and deadline>time.time(),'invalid checkpoint watcher lifetime')
+    # A single bounded stat probe reads only the exact configured result names.
+    remote="""import json,sys
+from pathlib import Path
+root=Path(sys.argv[1])
+if Path('/proc/sys/kernel/random/boot_id').read_text().strip()!=sys.argv[2]:
+    raise ValueError('checkpoint source boot changed')
+seq=int(sys.argv[3]); hot=root/'hot'
+closed=(hot/'resident/results'/f'{seq:06d}'/'CLOSED.json').is_file()
+print(json.dumps(dict(closed=closed,exited=(hot/'EXIT.json').is_file())))
+"""
+    directory.mkdir(exist_ok=True)
+    with (directory/'watch.guard').open('ab') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        for ordinal in range(cursor.size):
+            if (ordinal+1)%cursor.every and ordinal+1!=cursor.size:continue
+            sequence=cursor.first+ordinal
+            name=f'finite-{sequence:06d}';state=directory/name
+            plan=dict(task_identity=name,host=host,target=str(target),job=dict(source_boot=source_boot,
+                task=dict(finite_boundary=dict(sequence=sequence,run=run_id))))
+            marker=state/'archive/QUEUE-RETIRED.json'
+            if marker.is_file():
+                previous=read(marker)
+                complete=read(previous['complete_ref'])
+                require(complete['intent']['run_id']==run_id and complete['intent']['task_identity']==name and
+                        complete['intent']['finite_queue']==config['archive']['finite_queue'],
+                        'prior queue retirement belongs to a different run or task')
+                continue
+            complete=Path(client['root'])/'archives'/run_id/name/'COMPLETE.json'
+            while not complete.is_file() and not (state/'archive/closed-return.tar').is_file():
+                remaining=deadline-time.time()
+                require(remaining>0,'checkpoint watcher deadline; keep queue and source')
+                command=shlex.join(['python3','-B','-c',remote,str(target),source_boot,str(sequence)])
+                status=json.loads(subprocess.check_output(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8',
+                    host,command],timeout=min(remaining,checkpoint['timeout_seconds'])))
+                if status['closed']:break
+                require(not status['exited'],'resident stopped before the next checkpoint; keep queue and source')
+                time.sleep(min(poll,max(0,deadline-time.time())))
+            archive_transport(config,state,plan)
 
 
 def main():
     import argparse
-    parser=argparse.ArgumentParser();parser.add_argument('--config',required=True);parser.add_argument('--transport',required=True);parser.add_argument('--state-directory')
-    args=parser.parse_args();config=read(args.config)
-    directory=Path(args.state_directory or args.transport)
+    parser=argparse.ArgumentParser();parser.add_argument('--config');parser.add_argument('--transport');parser.add_argument('--state-directory')
+    parser.add_argument('--finite-experiment');parser.add_argument('--site');parser.add_argument('--generation-ref')
+    parser.add_argument('--watch-finite',action='store_true')
+    args=parser.parse_args()
+    if args.watch_finite:
+        require(args.finite_experiment and args.site and args.state_directory and
+                not (args.config or args.transport or args.generation_ref),'configure the finite watcher from one experiment')
+        finite_runtime_paths()
+        from multimodal_jev.local_config import load_config
+        experiment,provenance=load_config(args.finite_experiment,args.site)
+        watch_finite(experiment,provenance,Path(args.state_directory))
+        return
+    require(args.config and args.transport,'archive config and transport are required')
+    config=read(args.config);directory=Path(args.state_directory or args.transport)
     from storage import commit
     try:
+        if args.finite_experiment or args.site or args.generation_ref:
+            require(args.finite_experiment and args.site and args.generation_ref,
+                    'finite experiment, site and current generation must be bound together')
+            finite_runtime_paths()
+            from multimodal_jev.local_config import load_config
+            experiment,_=load_config(args.finite_experiment,args.site)
+            config,_=bind_finite_queue(config,experiment,pin(args.generation_ref))
         ref=archive_transport(config,directory,read(Path(args.transport)/'TRANSPORT.json'))
         commit(directory/'ARCHIVE-STATUS.json',dict(status='complete',complete_ref=ref,source_removed=False),replace=True)
     except Exception as error:

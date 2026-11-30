@@ -100,6 +100,8 @@ def prepare(experiment, site):
         sources={name:HERE/name for name in (*MEMBERS,'finite_owner.py','finite_launch.py','finite_decision.py','policy_bounds.py')}
         sources['events.py']=LAUNCH/'source/events.py'
         sources['continuous_policy.py']=LAUNCH/'source/continuous_policy.py'
+        if cfg['schema']=='finite-producer-kit-v1' and generation.get('queue_retention'):
+            sources['pull_closed.py']=LAUNCH/'source/pull_closed.py'
         sources.update({name:LAUNCH/name for name in ('retained_hf_fsdp_control.py','launch_retained_hf_fsdp.py')})
         stage['overlay']={name:copy(p,name) for name,p in sources.items()}
         copy(HERE/'stage_finite_actor.py','stage_finite_actor.py')

@@ -71,7 +71,13 @@ def run():
     for free,available in [(8_000,-1),(18_000,-1),(8_000,30_000)]:
         st=SimpleNamespace(f_blocks=100_000,f_bavail=free,f_frsize=1<<30,f_files=100_000,f_favail=available)
         with patch('os.statvfs',return_value=st):reject(lambda:archive_headroom(Path('.'),0))
-    return dict(scope='CPU fixture',accepted=2,held=5,rejected_evidence=6,rejected_storage=3)
+    absolute=100_000_000_000
+    for free,inodes,accept in [(absolute+1,50,True),(absolute,50,False),(absolute+1,-1,False),(absolute+1,49,False)]:
+        st=SimpleNamespace(f_blocks=10**13,f_bavail=free,f_frsize=1,f_files=1000,f_favail=inodes)
+        with patch('os.statvfs',return_value=st):
+            probe=lambda:archive_headroom(Path('.'),1,min_free_bytes=absolute)
+            probe() if accept else reject(probe)
+    return dict(scope='CPU fixture',accepted=2,held=5,rejected_evidence=6,rejected_storage=6)
 
 
 if __name__=='__main__': print(json.dumps(run(),sort_keys=True))

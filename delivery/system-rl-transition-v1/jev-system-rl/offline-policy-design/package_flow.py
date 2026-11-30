@@ -20,6 +20,17 @@ def encode(obj):
 def read(path):return json.loads(path.read_bytes())
 
 
+def archive_headroom(dest,incoming,*,min_free_bytes=None):
+    check(type(incoming) is int and incoming>=0 and
+          (min_free_bytes is None or type(min_free_bytes) is int and min_free_bytes>0),
+          'invalid archive workload or reserve')
+    fs=os.statvfs(dest)
+    reserve=max(20<<30,(fs.f_blocks*fs.f_frsize+9)//10) if min_free_bytes is None else min_free_bytes
+    check(fs.f_blocks>0 and fs.f_files>0 and fs.f_favail>=0 and fs.f_favail*20>=fs.f_files and
+          fs.f_bavail*fs.f_frsize>=reserve+incoming,
+          'archive reserve insufficient or inode availability unknown')
+
+
 def syncdir(path):
     fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY)
     try:os.fsync(fd)
@@ -66,6 +77,8 @@ def validated_generation(g):
     mixed=g['scope']=='mixed_node'
     fields={'node','recording','group'} if mixed else {'recording','group'}
     check(g['roster_digest']==identity(g['slots']), 'roster digest changed')
+    check('queue_retention' not in g or (g['queue_retention']=='after_archived_checkpoint'
+          and g.get('purpose')=='fresh_generation'),'unsupported trajectory retention')
     if mixed:
         ns=g['nodes']
         check(isinstance(ns,list) and ns and len(set(ns))==len(ns) and set(ns)<=set(('P','S1','S2','D'))
@@ -92,6 +105,23 @@ class Flow:
     def binding(self,n):
         return dict(generation=self.key,ordinal=n,anchor=self.g['anchor'],publisher=self.g['publisher'],
                     fence=self.g['fence'],contract=self.g['contract'],validator=self.g['validator'])
+    def archive_payload(self,archive,n,manifest):
+        self._check_manifest(manifest,n)
+        if self.g.get('queue_retention'):
+            return archive/self.key/'payload'/('%08d'%n)/manifest['content']
+        return archive/'payload'/manifest['content']
+    def archive_proof(self,archive,n,manifest):
+        if self.g.get('queue_retention'):
+            return self.index(archive,'verified',n)
+        return archive/'verified'/(manifest['content']+'.json')
+    def retired(self,archive,n,manifest):
+        if not self.g.get('queue_retention'):return False
+        marker=self.index(archive,'retired',n)
+        if not marker.exists():return False
+        ref=read(marker)
+        check(ref['manifest']==identity(manifest) and ref['generation']==self.key and ref['ordinal']==n,
+              'retired receipt differs from its slot')
+        return True
     def seal(self,root,n,rows,*,fence):
         check(fence==self.g['fence'],'stale fence')
         path=self.index(root,'sealed',n);h=hashlib.sha256();length=0
@@ -109,15 +139,17 @@ class Flow:
         admit_writer()
         path=self.index(archive,'ready',n)
         self._check_manifest(manifest,n)
-        obj=archive/'payload'/manifest['content']
-        proof=archive/'verified'/(manifest['content']+'.json')
+        obj=self.archive_payload(archive,n,manifest)
+        proof=self.archive_proof(archive,n,manifest)
         if path.exists():
             check(read(path)==manifest,'archive slot conflict')
-            # A marker cannot substitute for the verified replica it certifies.
-            # Reuse its small proof and stat metadata without rescanning payload.
-            check(obj.is_file() and obj.stat().st_size==manifest['bytes']
-                  and read(proof)=={'content':manifest['content'],'bytes':manifest['bytes']},
-                  'ready receipt without intact verified object')
+            check(read(proof)=={'content':manifest['content'],'bytes':manifest['bytes']},
+                  'ready receipt without archive verification')
+            try:
+                present=obj.stat().st_size==manifest['bytes']
+            except FileNotFoundError:
+                present=False
+            check(present or self.retired(archive,n,manifest),'ready receipt without intact verified object')
             return manifest
         if not obj.exists():
             with temporary(obj.parent) as (tmp,f):
@@ -146,9 +178,10 @@ class Flow:
         if not notice.exists():return None
         m=read(notice);self._check_manifest(m,n)
         check(message is None or message==identity(m),'message/manifest mismatch')
-        obj=archive/'payload'/m['content']
+        check(not self.retired(archive,n,m),'trajectory retired; restore its archived checkpoint or a newer one')
+        obj=self.archive_payload(archive,n,m)
         check(obj.is_file() and obj.stat().st_size==m['bytes'],'archive replica unavailable')
-        proof=archive/'verified'/(m['content']+'.json')
+        proof=self.archive_proof(archive,n,m)
         check(proof.is_file() and read(proof)=={'content':m['content'],'bytes':m['bytes']},
               'archive receipt lacks first-copy content verification')
         key={k:m[k] for k in ('content','contract','validator')}
@@ -160,7 +193,44 @@ class Flow:
         # A notification arriving out of order never advances that cursor.
         m=self.admit(archive,local,n)
         if m is None:return None
-        return m,archive/'payload'/m['content']
+        return m,self.archive_payload(archive,n,m)
+
+    def retire_prefix(self,archive,clock,archive_ref):
+        """Called only by the independent checkpoint archiver after committing the backup."""
+        check(self.g.get('queue_retention')=='after_archived_checkpoint'
+              and clock['generation']==self.key and clock['successful_optimizer_steps']>0,
+              'no matching recoverable trajectory prefix')
+        through=clock['through'];self.slot(through)
+        check(archive==archive.resolve(),'redirected queue root')
+        chain=self.g.get('predecessor',{}).get('package_chain',identity([]))
+        rows=[]
+        for n in range(through+1):
+            manifest=read(self.index(archive,'ready',n))
+            self._check_manifest(manifest,n)
+            check(read(self.archive_proof(archive,n,manifest))==
+                  {'content':manifest['content'],'bytes':manifest['bytes']},'missing trajectory archive proof')
+            chain=identity([chain,identity(manifest)])
+            path=self.archive_payload(archive,n,manifest)
+            check(path==path.resolve() and
+                  ((path.is_file() and path.stat().st_size==manifest['bytes']) or
+                   self.retired(archive,n,manifest)),'missing or redirected queue payload')
+            rows.append((n,manifest,path))
+        check(chain==clock['package_chain'],'archived checkpoint and trajectory prefix differ')
+        reclaimed=0
+        for n,manifest,path in rows:
+            if not self.retired(archive,n,manifest):
+                put(self.index(archive,'retired',n),dict(generation=self.key,ordinal=n,
+                    manifest=identity(manifest),checkpoint_archive=archive_ref))
+            # The tombstone precedes unlink so a restart can retry without an unaccounted gap.
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            else:
+                reclaimed+=manifest['bytes']
+            # A previous attempt may have unlinked but stopped before syncing.
+            if path.parent.is_dir():syncdir(path.parent)
+        return reclaimed
     def record_boundary(self,local,n,checkpoint,step):
         self.slot(n)
         check(type(step)==int and step>=0 and isinstance(checkpoint,str) and len(checkpoint)==64

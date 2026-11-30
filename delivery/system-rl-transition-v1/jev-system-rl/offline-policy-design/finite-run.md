@@ -12,7 +12,9 @@
 | `stage_finite_actor.py /absolute/kit/STAGE.json` | 计算主机真实本地盘、原 trainer/初始权重、已转入的 kit | 在同一文件系统验证依赖和挂载布局后原子发布 TRAIN 配置。之后沿原 guard 调用 `launch_retained_hf_fsdp.py --config <TRAIN.local.json>`。|
 | `package_roles.py --config finite-experiment.template.json --site SITE.json producer` / `archive` | 本机可读的原登记、capture roots、独立归档客户端和只读拉取配置 | 当前包的原生调用完整后即封存；独立端完成内容和存储验证后逐包发布 READY。消费使用持久化索引去重和顺序接续；下一包未完成不阻塞已就绪前缀。已解析的 `ROLES.json` 也可独立使用。|
 | 原 actor 的 `finite_resident.serve` | READY 和恢复游标 | 同一 worker 消费；每 K 包或尾包保存，终包输出候选通知。没有分差或梯度时不伪造成功 step。|
+| 原归档入口 `checkpoint_archive.py --watch-finite --finite-experiment EXPERIMENT.json --site SITE.json --state-directory LOCAL_DIR` | 同一实验配置、已登记代和常驻消费者的封闭结果 | 由独立客户端后台运行。按配置的 checkpoint 节奏拉取当前代的完整恢复点，成功发布后自动回收所覆盖的共享队列载荷。归档失败留待原任务接续。 |
 | 原热切入口 `continuous_policy.activate` | 已提交的候选、实际拟合评分、独立归档凭证及固定的验收人口 | 在触碰服务前核对证据；未过保护项、旧策略不相符、缺少实例或缓存回执，均不能成为新代的生效策略。|
+| 原服务 inbox 的 LoRA 同步 | 通过代末采用决策的两个 PEFT 文件和 `ADAPTER-SYNC.json` | 二进制传输到推理机本地，排空、核对父策略及 rank/scale、清理旧缓存并加载。同步可以跨多个 optimizer step。 |
 | `check_finite_startup.py --config <TRAIN.local.json> --producer-boot <采样主机 boot> --steps 3` | 原八卡作业的启动凭据、逐包 inbox/READY/实际 optimizer 回执 | 校对同一新 run 连续成功更新和有限全局 loss；跳过的空梯度包不计入。只读运行，不向服务发请求或要求额外保存 checkpoint。|
 
 站点宏中的 `TRAINER_BINDINGS` 提供原 trainer 配置及摘要、目标本地目录、当前 boot/guard、逻辑资源到物理路径映射和行为策略引用。实际作业使用同一份具名运行配置生成生产者、消费者及归档角色绑定；不要把示例中的预算或 scope 当作实际测量。真实 `GENERATED.json` 必须匹配预先登记的 run、boot、父请求和 serving 证据，原始标记仅用于离线奖励。
@@ -26,3 +28,7 @@
 `ROLE_PLAN_READ_ROOT` 是归档和 kit 编制端可读的登记目录，包含 `REGISTERED.json`、`GENERATION.json` 和 `SOURCE-BINDINGS.json`。`PRODUCER_ROLE_BINDINGS` 配置本机 capture roots、hot、boot、guard、发布 fence、processor 和持久盘预算。`ARCHIVE_ROLE_BINDINGS` 配置独立客户端、`client_ref`、`archive_root` 和 `archive_workload_bytes`。使用 `closed_pull`（`host`、`source_root`、`timeout_seconds`、`max_package_bytes`）时，独立端先从原生产机自动拉取登记三件套，核对后最后提交 `REGISTERED.json`；再成组拉取未归档序号的清单和对应的已封闭对象。也可用已验收的只读源挂载。源 boot、索引、字节上限、摘要、传输退出状态和独立归档准入都通过后才发布 READY。
 
 正式输入计划、节点目标及收据是不同事实。在 flow settings 中配置 `packaging.generations_in_run`（缺省 1）；同一课程阶段可连续多代。下一代编译时绑定 `previous_generation_ref` 和 `boundary_checkpoint_ref`，所有实际服务须返回新策略。独立归档端执行 `package_roles.py --config ROLES.json transition`，复用 archive 角色，对决策、父 checkpoint、endpoint、各实例的排空热切与缓存回执对账，发布前代唯一的 `NEXT.json`。消费者保留 worker 和 Adam，局部包序号从零开始、全局 optimizer step 和包链连续。迟到的旧包只存在于旧代命名空间；没有有效接续回执时不切换。中断后取已封闭恢复点，通过原 guard 重建已归档包前缀。CPU 两代协议与固定镜像小模型恢复分别验证；实际两代联调和部署限制见[验收记录](engineering-acceptance.md)。
+
+共享归档统一读取 `roles.archive_min_free_bytes`（新模板为十进制 100 GB），按剩余字节 ≥ 此值 + 待写预算检查；可用 inode 需独立达到 5%。在封闭的 flow settings 中设置 `consume.queue_retention=after_archived_checkpoint` 启用回收。站点的 `ARCHIVE_ROLE_BINDINGS` 提供归档角色本地热目录下独立的 `retention_guard`，以及 `checkpoint` 对象的 `host`、`local_staging_bytes`、`max_bytes`、`timeout_seconds`、`poll_seconds`；归档使用现有 `client_ref`，训练端还是只读共享盘。每次归档只处理配置指定的 checkpoint 边界，回收时用已核验的恢复点和包链，记录回收凭据后清掉其覆盖的共享队列载荷。READY 清单、摘要、消费记录与 checkpoint 保留；旧恢复点不能重新消费已回收的载荷。现有历史队列、生产机原始回包和本地封存源不在回收范围。
+
+代末证据在 `parent_endpoints_refs` 引用登记时的所有推理端点。原热切入口校对这些端点摘要及实例集合，读取已验收的父策略 step，发送两个 PEFT 文件和一份小清单。完整恢复归档由原训练侧保管，推理端依赖自己加载的基座。收齐推理实例的实际切换和缓存回执才发布下一代使用的策略。

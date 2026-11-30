@@ -31,4 +31,8 @@
 
 生产机的固定镜像已从本地封版只读加载并核对 1,298 个已登记文件，覆盖原控制器、封包入口和 Jev 宏解析器。首次验收暴露 CPU 封包导入 Transformers 时探测 NPU 驱动，在无设备容器内找不到驱动库；将既有 CPU 检查的探测处理收进实际封包入口，并限制在处理器相关导入期间。用同一无设备镜像复验真实模型目录，tokenizer、音频处理器和位置编码入口均初始化成功，未加载模型权重或引入 `torch_npu`。邮箱重启复用和低归档容量拦截在封版上复验通过。该结果验证加载和部署边界，正式新作业仍为 0/3。
 
-复核命令：训练主机执行 `python3 -B verify_finite_diagnostic.py --config <原 TRAIN.local.json>`；输出包含张量对比、分母、时间和 checkpoint 摘要。CPU 入口 `check_finite_archive.py` 和 `check_finite_boundary.py` 复验发布/拒绝路径。[配置与运行入口](finite-run.md)。
+共享归档的新实验模板使用 100 GB 字节预留加工作预算。CPU 集成测试实走原归档读取、CAS 文件安装、提交和回收入口，验证提交中断时三个包均保留，接续后仅回收已覆盖的两个包。第三个包、历史共享对象和生产源保留。正式挂载约 5.5 TiB 可用，可用 inode 指标未提供，仍待归档准入。
+
+推理同步独立使用三个成员。CPU 实际发送和接收进程验证了从 step 0 同步到 step 8、重复传输、拒绝未采用候选、错误父版本、错误 LoRA scale、额外文件及内容篡改。原 ASGI 排空测试同时通过。业务 NPU 端点和实际模型热加载仍待验证，新的正式 optimizer 更新仍为 0/3。
+
+复核命令为 `check_finite_archive.py`、`check_finite_boundary.py` 及 `check_continuous_activation.py --release <封版> --scratch <本地临时目录>`。训练主机可运行 `verify_finite_diagnostic.py --config <原 TRAIN.local.json>` 获取历史诊断的摘要和时延。[配置与运行入口](finite-run.md)

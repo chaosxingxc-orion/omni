@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import os
 import inspect
-from io_utils import BASE,HERE,doc,pin,require
+from io_utils import BASE,HERE,MODEL,doc,pin,require
 
 def worker_process_environment():
     """Mirror official CLI spawn setup before importing the vLLM runtime.
@@ -356,7 +356,6 @@ class GenerationDrain:
 
 def local_successor(inbox, marker, previous):
     """Authenticate the direct next optimizer commit before touching the engine."""
-    from publication import validate_publication
     require(marker.resolve()==marker, 'checkpoint marker must be immutable local data')
     change=doc(pin(marker))
     require(set(change)=={'previous','successor'} and change['previous']==previous,
@@ -369,6 +368,14 @@ def local_successor(inbox, marker, previous):
                 'checkpoint successor escapes local inbox')
     contained(successor)
     old=doc(previous);new=doc(successor)
+    from inference_adapter import SYNC_SCHEMA, check_sync
+    if new.get('schema')==SYNC_SCHEMA:
+        check_sync(new,successor['path'],model=MODEL)
+        require(new['predecessor_sha256']==previous['sha256'] and new['predecessor_version']==old['version']
+                and new['step']>old['step'],'wrong inference sync predecessor')
+        return successor
+    require(old.get('schema')!=SYNC_SCHEMA,'finite sync cannot fall back to legacy checkpoint wire')
+    from publication import validate_publication
     contained(new['publication_ref'])
     publication=doc(new['publication_ref'])
     contained(publication['checkpoint_ref'])

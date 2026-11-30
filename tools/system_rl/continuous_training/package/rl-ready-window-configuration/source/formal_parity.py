@@ -74,6 +74,30 @@ def relocate_candidate(policy_ref, checkout, destination):
                     asset_manifest_ref=manifest, assets=assets))
 
 
+def relocate_inference_sync(policy, publication, verdict, previous, parent_version, checkout, destination):
+    """Project the accepted boundary into exactly two PEFT files and a small manifest."""
+    import hashlib
+    from inference_adapter import SYNC_SCHEMA, SYNC_ASSETS
+    require(verdict['status']=='accepted' and verdict['generation']==publication['scientific_contract']['generation']
+            and verdict['candidate']==policy['version']==publication['artifact_version']
+            and policy['step']==publication['step'] and policy['assets']==publication['assets'],
+            'only an accepted finite boundary may produce an inference adapter package')
+    assets={}
+    for ref in publication['assets']:
+        name=Path(ref['path']).name
+        require(name in SYNC_ASSETS and name not in assets,'unexpected inference adapter asset')
+        body=local_path(ref['path']).read_bytes()
+        require(len(body)==ref['bytes'] and hashlib.sha256(body).hexdigest()==ref['sha256'],'adapter export changed')
+        actual=receipt_bytes(checkout/name,body)
+        assets[name]=dict(actual,path=str(destination/name))
+    require(set(assets)==set(SYNC_ASSETS),'incomplete inference adapter asset set')
+    manifest=dict(schema=SYNC_SCHEMA,kind='checkpoint',model=policy['model'],thinking=policy['thinking'],
+        step=publication['step'],version=policy['version'],artifact_version=policy['version'],
+        assets=[assets[name] for name in SYNC_ASSETS],predecessor_sha256=previous['sha256'],
+        predecessor_version=parent_version,checkpoint_sha256=publication['checkpoint_ref']['sha256'])
+    return dict(write(checkout/'ADAPTER-SYNC.json',manifest),path=str(destination/'ADAPTER-SYNC.json'))
+
+
 def previous_capture(state, *, session_ref=None):
     require(state['consumed_cohorts'] and state.get('capture'), 'prior capture evidence missing')
     latest = state['consumed_cohorts'][-1]
@@ -101,7 +125,14 @@ def publish_inbox(remote, service, checkout, target, previous, successor, step, 
     require(wire_format in ('json_base64','raw_members_v1'),'unknown inbox wire format')
     binary=wire_format=='raw_members_v1'
     started=time.monotonic();files = {}; blocks=[]
-    for path in sorted(checkout.rglob('*')):
+    if Path(successor['path']).name=='ADAPTER-SYNC.json':
+        from inference_adapter import SYNC_ASSETS
+        paths=[checkout/name for name in (*SYNC_ASSETS,'ADAPTER-SYNC.json')]
+        require(binary and all(p.is_file() and p==p.resolve() for p in paths)
+                and sorted(checkout.iterdir())==sorted(paths),'unexpected members in inference adapter package')
+    else:
+        paths=sorted(checkout.rglob('*'))
+    for path in paths:
         if path.is_file():
             if binary:
                 import hashlib

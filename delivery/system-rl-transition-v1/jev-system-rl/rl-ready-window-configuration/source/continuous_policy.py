@@ -114,16 +114,39 @@ def read_lane_receipts(command, container, directory, names):
         return {m.name: archive.extractfile(m).read() for m in members}
 
 
+def finite_parent_lanes(proof, parent, providers, read_ref=read):
+    """The generation already pinned its serving endpoints at reservation."""
+    generation=read_ref(proof['generation_ref'])
+    refs=proof['parent_endpoints_refs']
+    expected={session['endpoint_witness'] for session in generation['capture_sources'].values()}
+    require(refs and {ref['sha256'] for ref in refs}==expected
+            and len({ref['sha256'] for ref in refs})==len(refs),'wrong registered parent endpoint witnesses')
+    lanes={}
+    for ref in refs:
+        endpoint=read_ref(ref)
+        require(endpoint['schema']=='continuous-training-endpoints-v1'
+                and endpoint['passed'] is True and endpoint['fixture'] is False
+                and endpoint['policy_version']==parent['version'] and endpoint['model']==parent['model']
+                and endpoint['thinking'] is False and endpoint['asset_manifest_ref']==parent['asset_manifest_ref'],
+                'endpoint did not serve the finite parent policy')
+        for name,lane_ref in endpoint['lanes'].items():
+            require(lanes.setdefault(name,lane_ref)==lane_ref,'conflicting finite parent lane receipts')
+    require(set(lanes)==set(providers)==set(generation['registered_lanes'])==set(proof['registered_lanes']),
+            'incomplete finite parent replica set')
+    return {name:read_ref(ref) for name,ref in lanes.items()}
+
+
 def activate(config,state,root,*,replacement=None):
     """Drive only the owner marker and existing service; no calls to generate."""
     import os
     from contextlib import ExitStack
     from formal_rollout import settings,lane_providers,lease_plan,acquire,release,provider_modules,close_tunnel
-    from formal_parity import previous_capture,relocate_candidate,publish_inbox,receipt_bytes
+    from formal_parity import previous_capture,relocate_candidate,relocate_inference_sync,publish_inbox,receipt_bytes
     from publication import validate_publication
     spec,primary=settings(config);providers=lane_providers(config,spec,primary)
     policy=read(state['policy_ref'])
     initial=policy['kind']=='branch_initial'
+    finite=False
     if initial:
         branch=read(state['branch_initial_ref'])
         if 'admission_ref' in policy:
@@ -148,7 +171,8 @@ def activate(config,state,root,*,replacement=None):
                  artifact_version=policy['artifact_version'],assets=policy['assets'])
     else:
         pub=validate_publication(policy['publication_ref'],verify_parity=False)
-        if pub['scientific_contract'].get('schema')=='finite-package-optimizer-v1':
+        finite=pub['scientific_contract'].get('schema')=='finite-package-optimizer-v1'
+        if finite:
             # The fit is a proposal. A queue marker or a new LoRA digest is not a
             # gain decision. Read immutable evidence before acquiring or touching any lane.
             from finite_decision import decide
@@ -168,11 +192,17 @@ def activate(config,state,root,*,replacement=None):
             opts['protocol']=='apply-local-marker-v1' and spec['ssh']['target']==primary['host'],
             'continuous rollout requires dedicated resident provider')
     require(pub['step']==state['step'] and (initial or pub['checkpoint_ref']==state['resume_ref']),'wrong actor publication')
-    first=initial or state['resume_ref']==config.get('initial_resume_ref')
+    first=initial or (not finite and state['resume_ref']==config.get('initial_resume_ref'))
     policy_anchor={'branch_ref':pub['branch_ref']} if initial else {'checkpoint_ref':pub['checkpoint_ref']}
     from session_lease import enabled,get,boundary
     session=get(config) if enabled(config) else None
-    if replacement:
+    if finite:
+        parent=read(proof['parent_policy_ref'])
+        require(replacement is None and proof['parent_policy_ref']['sha256']==pub['scientific_contract']['anchor']
+                and state['step']>parent['step'] and pub['artifact_version']!=parent['version'],
+                'finite switch requires a distinct successor to the registered active predecessor')
+        before=finite_parent_lanes(proof,parent,providers)
+    elif replacement:
         require(not first and replacement['iteration_ref']==pin(config['_path']) and
                 replacement['checkpoint_ref']==state['resume_ref'] and replacement['providers']==spec['provider_refs'],
                 'replacement does not match the committed transition')
@@ -189,11 +219,8 @@ def activate(config,state,root,*,replacement=None):
         before={k:read(p['initial_lane_ref'] if first else read(capture['endpoint_witness_ref'])['lanes'][k])
                 for k,p in providers.items()}
     active={k:read(v['activation_ref']) for k,v in before.items()}
-    if not initial and pub['scientific_contract'].get('schema')=='finite-package-optimizer-v1':
-        parent=read(proof['parent_policy_ref'])
-        require(not first and proof['parent_policy_ref']['sha256']==pub['scientific_contract']['anchor']
-                and set(providers)==set(active)==set(proof['registered_lanes'])
-                and all(a['policy_version']==parent['version'] and same(a['weights_ref'],parent['assets'][0])
+    if finite:
+        require(all(a['policy_version']==parent['version'] and same(a['weights_ref'],parent['assets'][0])
                         for a in active.values()),'wrong active parent policy or replica set')
     root.mkdir(parents=True,exist_ok=True); fence=root/'lease';closed=root/'ACTIVATIONS-CLOSED.json'
     if session:remote,ready,service=(session[k] for k in ('remote','ready','service'))
@@ -208,10 +235,20 @@ def activate(config,state,root,*,replacement=None):
             require(all(read(p['service_config'])['policy_overlay']['update_mount']==str(inbox) for p in providers.values())
                     and all(a['policy_ref']==active[primary['lane']]['policy_ref'] for a in active.values()),
                     'provider inbox or active policy differs')
-            checkout=root/'adapter-input';successor=relocate_candidate(state['policy_ref'],checkout,target)
             prior=active[primary['lane']]['policy_ref']
+            if finite:
+                checkout=root/'adapter-sync'
+                successor=relocate_inference_sync(policy,pub,verdict,prior,parent['version'],checkout,target)
+                predecessor_step=parent['step']
+                wire_format='raw_members_v1'
+            else:
+                checkout=root/'adapter-input'
+                successor=relocate_candidate(state['policy_ref'],checkout,target)
+                predecessor_step=state['step']-1
+                wire_format='json_base64'
             if not (root/'MARKER.json').exists():
-                write(root/'MARKER.json',publish_inbox(remote,service,checkout,target,prior,successor,state['step']-1,session=session))
+                write(root/'MARKER.json',publish_inbox(remote,service,checkout,target,prior,successor,predecessor_step,
+                                                       session=session,wire_format=wire_format))
         width = opts.get('activation_concurrency', 1)
         # provider_modules temporarily binds process-wide imports. Enter it
         # once on the calling thread, and open all tunnels before sending POST.
@@ -270,10 +307,13 @@ def activate(config,state,root,*,replacement=None):
     if evidence != verified:
         verify(pub,evidence)
     clean={k:v for k,v in pub.items() if k not in ('bounded_tp4_ref','updated_rcp_ref','runtime_ref')}
-    if not initial and pub['scientific_contract'].get('schema')=='finite-package-optimizer-v1':
+    if finite:
         clean['finite_decision_ref']=finite_decision
     new=write(root/'POLICY-PUBLISHED.json',dict(clean,status='published_for_fresh_sampling',continuous_activation_ref=evidence))
     if initial:
         manifest=write(root/'ASSETS.json',dict(status='CLOSED_IMMUTABLE',assets=policy['assets'],publication_ref=policy['publication_ref']))
         return write(root/'POLICY.json',dict(policy,admission_ref=new,asset_manifest_ref=manifest))
+    if finite:
+        manifest=write(root/'ASSETS.json',dict(status='CLOSED_IMMUTABLE',assets=policy['assets'],publication_ref=new))
+        return write(root/'POLICY.json',dict(policy,publication_ref=new,asset_manifest_ref=manifest))
     return write(root/'POLICY.json',dict(policy,publication_ref=new))

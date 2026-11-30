@@ -12,6 +12,7 @@ from pathlib import Path
 import types
 from io_utils import MODEL, canonical, digest, doc, pin, require, save, storage
 from protocol import readback
+from inference_adapter import SYNC_SCHEMA, check_sync
 
 CURRENT = contextvars.ContextVar('omni_iteration_request', default=None)
 
@@ -124,12 +125,16 @@ class ServiceOverlay:
         self.models.model_name = types.MethodType(model_name, self.models)
         self.engine.generate = generate
 
-    async def activate(self, policy_ref, profile_ref):
+    async def activate(self, policy_ref, profile_ref, *, checked_sync=None):
         self.owner_check()
         require(not self.calls, 'NEW_OVERLAY_INSTANCE_PER_POLICY')
         policy, profile = doc(policy_ref), doc(profile_ref)
+        sync=policy.get('schema')==SYNC_SCHEMA
         base=policy['kind']=='base'
-        if not self.fixture and not base:
+        if sync:
+            if checked_sync is None:check_sync(policy,policy_ref['path'],model=MODEL,pin=pin)
+            else:require(checked_sync==policy,'verified adapter manifest drift')
+        elif not self.fixture and not base:
             if policy['kind']=='branch_initial':
                 from initial_policy import validate_initial
                 validate_initial(policy)
@@ -162,7 +167,7 @@ class ServiceOverlay:
         weights = next(a for a in policy['assets'] if Path(a['path']).name == 'adapter_model.safetensors')
         check_adapter_geometry(policy, self.adapter_geometry)
         # Verify the actual bytes before loading; no copy of a live directory.
-        require(pin(weights['path']) == weights, 'CLOSED_ADAPTER_BYTES')
+        if not sync:require(pin(weights['path']) == weights, 'CLOSED_ADAPTER_BYTES')
         alias = policy['artifact_version']
         if self.fixture:
             request = types.SimpleNamespace(lora_name=alias, lora_path=str(Path(weights['path']).parent))
@@ -176,7 +181,7 @@ class ServiceOverlay:
             args=(loaded.lora_int_id, loaded.lora_path, weights['sha256'], self.fixture)))
         readback(rows, loaded.lora_int_id, weights)
         self.active = dict(base=False,alias=alias, adapter_id=loaded.lora_int_id, weights_ref=weights,
-            fixture=self.fixture, policy_ref=policy_ref, publication_ref=policy['publication_ref'],
+            fixture=self.fixture, policy_ref=policy_ref, publication_ref=policy_ref if sync else policy['publication_ref'],
             policy_version=policy['artifact_version'], endpoint=self.endpoint, service_identity=self.service_identity,
             source_boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(), workers=rows,
             profile_ref=profile_ref)
@@ -185,14 +190,22 @@ class ServiceOverlay:
 
     async def replace_checkpoint(self, successor, profile, precision):
         """Called under the original owner guard and serialized generation boundary."""
-        from publication import validate_publication
         self.owner_check()
         old=self.active
         require(self.bounded_candidate and old and not old['base'] and not self.calls,'drained local diagnostic required')
         new=doc(successor)
-        published=validate_publication(new['publication_ref'])
-        require(new['artifact_version']!=old['alias'] and published['assets']==new['assets']
-                and published['status']=='candidate_for_updated_parity','invalid successor')
+        sync=new.get('schema')==SYNC_SCHEMA
+        require(new['artifact_version']!=old['alias'],'successor is already active')
+        if sync:
+            check_sync(new,successor['path'],model=MODEL,pin=pin)
+            require(getattr(self,'continuous_activation',False) and new['predecessor_sha256']==old['policy_ref']['sha256']
+                    and new['predecessor_version']==old['policy_version']
+                    and new['step']>doc(old['policy_ref'])['step'],'wrong inference sync predecessor')
+        else:
+            from publication import validate_publication
+            published=validate_publication(new['publication_ref'])
+            require(published['assets']==new['assets'] and
+                    published['status']=='candidate_for_updated_parity','invalid successor')
         check_adapter_geometry(new, self.adapter_geometry)
         from vllm.entrypoints.serve.lora.protocol import UnloadLoRAAdapterRequest
         root=self.root
@@ -212,7 +225,8 @@ class ServiceOverlay:
         save(self.root/'PRECISION.json',doc(pin(root/'PRECISION.json')))
         save(self.root/'CACHE-POLICY.json',dict(kv_cache=True,prefix_cache=True,reset_succeeded=True,
              policy_ref=successor,precision_ref=precision,previous_activation_ref=self.activation_ref))
-        activation=await self.activate(successor,profile)
+        activation=(await self.activate(successor,profile,checked_sync=new) if sync
+                    else await self.activate(successor,profile))
         require(set(await self.engine.list_loras())=={self.active['adapter_id']} and
                 old['adapter_id']!=self.active['adapter_id'],'engine successor identity drift')
         save(self.root/'SWITCHED.json',dict(old_id=old['adapter_id'],new_id=self.active['adapter_id'],

@@ -206,7 +206,7 @@ def serve(worker,adapted,spec,hot,rank,world,sealed):
             time.sleep(owner['poll_seconds'])
         manifest=msg[0]
         def unpack():
-            with (archive/'payload'/manifest['content']).open('rb') as stream:
+            with flow.archive_payload(archive,n,manifest).open('rb') as stream:
                 states=[json.loads(line) for line in stream]
             inputs=pack_states(states,pad=worker.tokenizer.pad_token_id,context_limit=context_limit)
             check(len(states)==manifest['states'],'package state count differs')

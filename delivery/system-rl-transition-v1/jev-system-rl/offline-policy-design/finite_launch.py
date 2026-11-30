@@ -29,9 +29,16 @@ def validate_restore(spec,bundle,flow,contract,settings):
           and digest(commit)==spec['restore_checkpoint']['sha256'],'wrong recovery source')
     rec=json.loads(commit.read_bytes());end=json.loads(closed.read_bytes())
     from finite_transition import checkpoint_context
-    flow,contract,cursor=checkpoint_context(flow,contract,settings,Path(spec['finite_stream']['archive_root']),
+    archive=Path(spec['finite_stream']['archive_root'])
+    flow,contract,cursor=checkpoint_context(flow,contract,settings,archive,
                                               rec,verify_prefix=True)
     ordinal=cursor.state['through']
+    if ordinal+1<cursor.size and flow.g.get('queue_retention'):
+        pending=flow.index(archive,'ready',ordinal+1)
+        if pending.is_file():
+            manifest=json.loads(pending.read_bytes())
+            flow._check_manifest(manifest,ordinal+1)
+            check(not flow.retired(archive,ordinal+1,manifest),'restore checkpoint predates retired trajectory packages')
     check(rec['kind']=='lora_training_state' and rec['recoverable'] is True and rec['contract']==contract
           and rec['world_size']==len(spec['devices']) and step>0 and rec['step']==step
           and end['checkpoint']==dict(path=str(commit),sha256=digest(commit),bytes=commit.stat().st_size)

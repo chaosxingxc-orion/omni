@@ -17,6 +17,7 @@ def advance(old, clock, old_contract, last_ref, msg, settings):
           'generation did not continue the actual terminal checkpoint')
     for k in ('run','stream','nodes','scope','actor_geometry','environment_digest','upstream_vector_digest','contract','validator','publisher'):
         check(old.g[k]==new.g[k],'unregistered lineage change: '+k)
+    check(old.g.get('queue_retention')==new.g.get('queue_retention'),'unregistered queue retention change')
     check(msg['schema']=='archived-applied-generation-v1' and msg['parent']==old.key and
           msg['checkpoint']==prev['checkpoint'] and msg['active']==new.g['anchor']!=old.g['anchor'] and
           set(msg['lanes'])==set(old.g['registered_lanes'])==set(new.g['registered_lanes']) and

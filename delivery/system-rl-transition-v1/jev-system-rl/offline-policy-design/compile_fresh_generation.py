@@ -153,6 +153,8 @@ def plan(c,read=pinned,*,reserved=None):
            environment_digest=c['environment_ref']['sha256'],upstream_vector_digest=c['upstream_ref']['sha256'],
            contract=identity([objective,profile]),settings_digest=identity(settings),capture_sources=sessions,
            registered_lanes=sorted({lane for session in c['capture_sessions'].values() for lane in session['lanes']}))
+    if 'queue_retention' in settings['consume']:
+        g['queue_retention']=settings['consume']['queue_retention']
     if 'previous_generation_ref' in c:
         previous=Flow(read(c['previous_generation_ref']))
         clock=read(c['boundary_checkpoint_ref'])['clock']

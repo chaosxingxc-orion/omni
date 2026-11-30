@@ -774,12 +774,10 @@ def produce(iteration_path, experiment_path, site, *, prepare_only=False):
         archive=Path(experiment['consumer']['archive_root'])
         require(str(archive)==experiment['roles']['archive']['archive_root'] and archive.is_absolute()
                 and archive==archive.resolve(),'inconsistent archive binding')
-        fs=os.statvfs(archive if archive.is_dir() else archive.parent)
-        budget=experiment['roles']['archive']['archive_workload_bytes']
-        require(type(budget) is int and budget>=0 and fs.f_blocks>0 and fs.f_files>0 and fs.f_favail>=0
-                and fs.f_favail/fs.f_files>=.05
-                and fs.f_bavail*fs.f_frsize>=max(20*1024**3,.1*fs.f_blocks*fs.f_frsize)+budget,
-                'archive reserve insufficient or inode availability unknown; keep prepared requests')
+        from package_flow import archive_headroom
+        roles=experiment['roles']
+        archive_headroom(archive if archive.is_dir() else archive.parent,roles['archive']['archive_workload_bytes'],
+                         min_free_bytes=roles.get('archive_min_free_bytes'))
         done={}
         for name,row,marker,value in requests:
             request(config,root,row['sequence'],'capture',row['input_ref'],plan['policy_ref'],row['endpoint_ref'])

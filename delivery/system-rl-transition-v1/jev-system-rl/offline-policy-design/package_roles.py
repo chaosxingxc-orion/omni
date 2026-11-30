@@ -8,7 +8,7 @@ from pathlib import Path
 from contextlib import contextmanager
 from finite_groups import identity
 from native_package_stream import NativeProducer
-from package_flow import Flow,put,read
+from package_flow import Flow,archive_headroom,put,read
 from reward_kernel import check
 
 
@@ -25,14 +25,6 @@ def require_local(root,budget):
     from capture_protocol import local_storage
     check(root==root.resolve() and root.is_dir() and type(budget) is int and budget>=0,'invalid hot root/budget')
     local_storage(root,budget)
-
-
-def archive_headroom(dest, incoming):
-    check(type(incoming) is int and incoming>=0,'invalid archive workload budget')
-    st=os.statvfs(dest)
-    check(st.f_blocks>0 and st.f_favail>=0 and st.f_files>0 and
-          st.f_bavail*st.f_frsize-incoming>=max(20*1024**3,.1*st.f_blocks*st.f_frsize)
-          and st.f_favail/st.f_files>=.05,'archive reserve insufficient or inode availability unknown')
 
 
 @contextmanager
@@ -129,7 +121,8 @@ def main(config,role,*,site=None):
         check(root.is_absolute() and root==root.resolve(),'invalid local mirror of original registration')
         if role!='producer' and 'closed_pull' in c['archive']:
             dest=Path(c['archive']['archive_root'])
-            archive_headroom(dest if dest.is_dir() else dest.parent,c['archive']['archive_workload_bytes'])
+            archive_headroom(dest if dest.is_dir() else dest.parent,c['archive']['archive_workload_bytes'],
+                             min_free_bytes=c.get('archive_min_free_bytes'))
             from finite_closed_pull import ensure_registration
             ensure_registration(experiment,provenance,root)
         def member(name):
@@ -180,7 +173,9 @@ def main(config,role,*,site=None):
             check(producer['source_boot']!=boot and
                   {s['boot_id'] for s in g['capture_sources'].values()}=={producer['source_boot']},
                   'source boot differs from registered capture or matches archive client')
-            archive_headroom(dest if dest.is_dir() else dest.parent,cfg.get('archive_workload_bytes',0))
+            def room(path,incoming):
+                archive_headroom(path,incoming,min_free_bytes=c.get('archive_min_free_bytes'))
+            room(dest if dest.is_dir() else dest.parent,cfg.get('archive_workload_bytes',0))
             writer=primitives(client,hot)
             if 'closed_pull' in cfg:
                 from finite_closed_pull import ClosedPull
@@ -209,7 +204,7 @@ def main(config,role,*,site=None):
                     return read(path) if path.exists() else None
                 def open_source(n,m):return (source/'payload'/m['content']).open('rb')
             if not dest.is_dir():writer['mkdir'](dest)
-            archive_headroom(dest,0)
+            room(dest,0)
             if role=='transition':
                 publish_next(c,flow,dest)
                 return
@@ -218,7 +213,7 @@ def main(config,role,*,site=None):
                 if m is None:return None
                 flow._check_manifest(m,n)
                 if not flow.index(dest,'ready',n).exists():
-                    archive_headroom(dest,m['bytes'])
+                    room(dest,m['bytes'])
                 return flow.archive(dest,n,m,lambda:open_source(n,m),admit_writer=lambda:None)
         else:raise ValueError('unknown owner role')
         drive(len(g['slots']),visit,poll=cfg['poll_seconds'],idle=cfg['idle_seconds'],deadline=cfg['deadline_epoch'],before_sweep=before_sweep)
