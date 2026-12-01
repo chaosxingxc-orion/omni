@@ -163,7 +163,7 @@ from .resume import (
     resume_declarations_from_document,
 )
 from .checkpoint_compatibility import (
-    CheckpointCompatibility, MultiCheckpointCompatibility, CheckpointCompatibilityError,
+    CheckpointCompatibility, MultiCheckpointCompatibility, ImageReleaseCompatibility, CheckpointCompatibilityError,
     validate_bridge_declarations,
 )
 
@@ -2103,6 +2103,8 @@ class FlightRuntime:
                             current_implementation=implementation,
                             declaration={"attempt_id": declaration.attempt_id,
                                          "checkpoint_sha256": declaration.checkpoint_sha256},
+                            **({"current_runtime_overlay": self._runtime_config_overlay}
+                               if isinstance(compatibility, ImageReleaseCompatibility) else {}),
                         )
                         protocol, implementation = verified["protocol_hash"], verified["implementation"]
                         proofs[declaration.attempt_id] = verified

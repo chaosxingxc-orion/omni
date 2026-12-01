@@ -464,7 +464,7 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
         if a['bridge_key'] != aid or not isinstance(bridges[aid], ImageReleaseCompatibility):
             raise ValueError('authenticated image release bridge required')
         old_bridge = bridges[aid]
-        for name in ('producer_workspace', 'producer_assets'):
+        for name in ('producer_workspace', 'producer_assets', 'producer_runtime'):
             for pin in evidence_pins(old_bridge.evidence.get(name)):
                 evidence_blob(pin)
         files = old_bridge.old_source(run_id=candidate['run_id'], predecessor_attempt_id=aid)
@@ -485,7 +485,8 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
             raise ValueError('checkpoint declaration differs')
         doc = inspect_checkpoint(path=cp['path'], sha256=cp['sha256'], plan=source)
         old_docs, composed = authenticated_old_config(files, old_bridge.predecessor_fragments, doc.header,
-                                                       old_bridge.evidence['startup_data_root'])
+                                                       old_bridge.evidence['startup_data_root'],
+                                                       old_bridge.runtime_overlay(files, run_id=candidate['run_id'], predecessor_attempt_id=aid))
         if registered.get('composed_config_hash') != doc.header.get('config_hash'):
             raise ValueError('registered configuration and checkpoint differ')
         if aid == candidate['attempt_id'] and (candidate.get('protocol_hash', source.protocol_hash) != source.protocol_hash
@@ -545,6 +546,13 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
         observed = inspect_generation(data_root=generation_root, plan=source, arm=values['arm'], source_root=cfg['repo'])
         attempt = json.loads(attempt_path.read_bytes())
         evidence_blob(a['reconciliation'])
+        if 'producer_runtime' in old_bridge.evidence:
+            container = json.loads(evidence_blob(old_bridge.evidence['producer_workspace']['container']))
+            reconciliation = json.loads(evidence_blob(a['reconciliation']))
+            settled_id = (reconciliation.get('container') if mode == 'stale-lease'
+                          else reconciliation.get('container', {}).get('id'))
+            if len(container) != 1 or container[0].get('Id') != settled_id:
+                raise ValueError('runtime producer differs from settled container')
         if mode == 'stale-lease':
             evidence_blob(a['lease'])
             lease = inspect_settlement(reconciliation=a['reconciliation'], lease=a['lease'], attempt=attempt,
