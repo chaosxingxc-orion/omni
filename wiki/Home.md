@@ -1,8 +1,3 @@
-# Omni 实验追踪
+# Omni Wiki
 
-本目录保存可审阅、可版本追踪的 Wiki 页面源文件，与 [GitHub Wiki](https://github.com/chaosxingxc-orion/omni/wiki) 同步。代码和工程文档合入主仓 main；实验结果、运行进展及失败记录同时发布到独立 Wiki。
-
-- [实验总账](https://github.com/chaosxingxc-orion/omni/wiki/Experiment-Tracking)
-- [研究现状、实验结果与 NPU 调度](https://github.com/chaosxingxc-orion/omni/wiki/Research-Status)
-
-记录完整实验结果、阶段进度、失败原因和工程验证，明确区分它们；不发布原始语音、逐样本推理文本、内部路径和凭据。所有时间默认 UTC。
+本目录保留曾随主仓发布的结果资产和历史页。现行研究导航维护在 [GitHub Wiki](https://github.com/chaosxingxc-orion/omni/wiki)，正文维护在主仓的 [研究总结](../docs/research/Research-Summary.md) 和 [工程复现指南](../docs/engineering/Reproduction.md)。

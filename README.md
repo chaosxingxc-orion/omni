@@ -1,53 +1,30 @@
-# omni
+# Omni
 
-Reusable engineering base for multimodal RSI experiments with openJiuwen and Qwen3-Omni on Ascend NPUs.
-The current business baseline is **Qwen3-Omni-30B-A3B-Instruct, thinking OFF**.
-Historical Thinking / Fold B configurations remain available for reproducing earlier results.
+Omni 研究如何让多模态模型从原始语音获取任务证据、完成语义判决，并用可验证的业务反馈优化整条流程。项目以 SLURP 的意图识别和槽位抽取为基准，使用 openJiuwen 编排，并在 Ascend 上运行 Qwen3-Omni。现行业务基座为 **Qwen3-Omni-30B-A3B-Instruct，thinking OFF**。
 
-New experiment execution uses the [configuration-driven runbook](docs/engineering/Experiment-Base.md).
-Deployment profiles choose the authorised instances and tensor parallelism; historical profiles are not current resource authorisation.
+## 研究贡献
 
-Code only. Datasets, features, vectors, prepared knowledge and model weights are not in this repository; the
-download and preparation scripts that rebuild them are.
+- **把语音理解拆成可验证的决策。** P 在实际召回的知识中排序意图，S1 判断槽位类型，S2 从音频抽取对应槽值，D 汇合证据后输出业务答案。节点回执可独立评分，完整流程保留端到端验收。
+- **从真实决策状态构造策略梯度。** 对合法互斥动作计算完整 token 事件的绝对概率，保留候选之外的概率质量。用节点奖励和完整路径奖励统一训练，显式处理上游动作改变对下游输入的影响。
+- **让实验可配置、可恢复。** 节点训练与系统训练共享生产、消费、优化器提交、恢复和评测链路。运行绑定镜像、权重、精度、数据与评分器，性能优化在已锁定的基线上以版本差量交付。
 
-## Layout
+## 已验收结果
 
-| path | what |
-| --- | --- |
-| `studies/speech-aware-evidence-acquisition/` | The study, imported from [chaosxingxc-orion/speech-aware-evidence-acquisition](https://github.com/chaosxingxc-orion/speech-aware-evidence-acquisition) and followed by the NPU/vLLM port commits (vLLM transport, CPU encoder pool, forced-causal nemotron geometry, port cells, deployment layer). Design: `docs/superpowers/specs/2026-10-28-npu-vllm-port-design.md`. |
-| `docs/datasets.lock.json` | The umbrella lock the study reads two directories above itself (same layout as [exploring-l4-intelligence](https://github.com/chaosxingxc-orion/exploring-l4-intelligence)). |
-| `adapters/` | `saea_adapters`: the encoder/device adapter layer installed into the image. |
-| `docker/saea-base/` | Build context of the `saea-base` experiment image (on top of `quay.io/ascend/vllm-ascend:v0.30.0rc2`). `build.sh` expects `umbrella/` (this repo's `docs/` + `studies/`), `adapters/` and an offline `wheelhouse/` staged beside it. |
-| `scripts/download/` | Sequential, resumable downloads of the model weights and datasets from huggingface.co / ModelScope / GitHub (`run_queue.sh`, `fetch_*.sh`, `mt_download.py`, `verify_hf.py`); the proxy comes from the environment. |
-| `scripts/prep/` | Feature and knowledge preparation not in the study's own `scripts/`: semantic-knowledge authoring, the agreement-free comparator and the downstream build. |
-| `scripts/npu/` | Host scripts for the NPU servers: container runners (`port_py.sh`, `port_cli.sh`), encoder runs (`port_encoder_*.sh`), serving (`npu_serve.sh`, `npu_deploy.sh`), card watcher, smoke. |
-| `scripts/probe/` | Offline probes and benchmarks (preflight probe, attention geometry, CPU encoder benchmarks, a fake vLLM server). |
+- 历史 **Thinking** 谱系在完整 SLURP TEST 的 13,078 条录音上，A0 系统将官方 SLU F1 从 **46.5558%** 提升到 **74.2334%**，提升 **27.6775 个百分点**。 [官方结果回执](studies/speech-aware-evidence-acquisition/docs/results/A0-Full-Test-Baseline.md)
+- P 知识库 v2 在约定的 TRAIN 召回人口中，动态 Top‑5 命中 **106,018/107,060（99.0267%）**。强化后的 P 已完成官方全量 TEST，按 Top‑3 保护项维持原策略。 [结果与证据范围](docs/research/Research-Summary.md)
+- 直接策略梯度在真实八卡环境完成 **P/S1/S2 混编连续三次更新**，D 和整套系统各完成 **一次有界更新**。正式多代采用和完整 DEV/TEST 的系统 RL 收益待验。 [实卡验收](docs/research/Research-Summary.md#最终结果)
 
-## Data root
+## 复现与扩展
 
-Scripts take the data root from `SPEECHRL_DATA_DIR` / `OMNI_ROOT`. Under it: `models/`, `datasets/`, `prepared/`,
-`vectors/`, `knowledge/`, `coordination/`, `attempts/` -- the study's relative layout. Every artifact is pinned by
-sha256 in the study's configs and receipts, so a rebuild is checked against the recorded hashes.
-
-## Serving
-
-Resident deployments are declared by profiles in
-`studies/speech-aware-evidence-acquisition/configs/deployment/`; `scripts/npu/npu_deploy.sh plan|up|status|down <profile>` refuses busy cards. Client concurrency comes
-from `scripts/serving/synthetic_sweep.py` (synthetic load only).
-
-## Queue separation
-
-Long-running work uses two independent detached queue families. The NPU queue contains only authorised model experiments and remains guarded by `card_queue_guardian.py`; the CPU queue contains checkpoint readers, scoring, diagnostics, preparation, and baseline locking, and is rejected if a job requests NPU cards. Both queues preserve their own state and runner lock, so CPU analysis can consume durable evidence while the next NPU identity is admitted. A terminal queue is never retried automatically.
-
-Start the coordinator after preparing separate queue files:
+第一次接入可先运行 CPU 演练。它从空目录生成配置，执行原入口的验证、计划、准备、运行和状态读取。
 
 ```bash
-python3 scripts/npu/dual_queue.py start \
-  --config ./dual-queue.json \
-  --state-dir ./dual-queue-state
-python3 scripts/npu/dual_queue.py status \
-  --config ./dual-queue.json \
-  --state-dir ./dual-queue-state
+python3 scripts/experiments/onboarding_drill.py
 ```
 
-The existing NPU queue remains the owner of physical card admission. The new experiment CLI coordinates task dependencies and service-lane quotas; it does not replace this gate or the FlightRuntime generation lease. SSH is used only to control and observe detached guardians; reconnect with the queue's explicit resume path after an interruption, and reconcile terminal or unknown identities before any retry.
+正式实验从版本化模板和本地部署配置开始。固定镜像、数据身份、权重、图和评分器的配置方法，以及新节点、新站点和中断恢复流程均有对应入口。 [工程复现指南](docs/engineering/Reproduction.md)
+
+- 研究目标、算法与评测。 [研究总结](docs/research/Research-Summary.md)
+- 模型与数据版本、来源和准备依赖。 [资产锁](docs/datasets.lock.json)
+- 语音研究、运行时与单元测试。 [研究源码](studies/speech-aware-evidence-acquisition/)
+- 读者导航与已验收成果。 [GitHub Wiki](https://github.com/chaosxingxc-orion/omni/wiki)
