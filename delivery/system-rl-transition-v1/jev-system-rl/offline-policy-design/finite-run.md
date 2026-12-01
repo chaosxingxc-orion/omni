@@ -32,3 +32,5 @@
 共享归档统一读取 `roles.archive_min_free_bytes`（新模板为十进制 100 GB），按剩余字节 ≥ 此值 + 待写预算检查；可用 inode 需独立达到 5%。在封闭的 flow settings 中设置 `consume.queue_retention=after_archived_checkpoint` 启用回收。站点的 `ARCHIVE_ROLE_BINDINGS` 提供归档角色本地热目录下独立的 `retention_guard`，以及 `checkpoint` 对象的 `host`、`local_staging_bytes`、`max_bytes`、`timeout_seconds`、`poll_seconds`；归档使用现有 `client_ref`，训练端还是只读共享盘。每次归档只处理配置指定的 checkpoint 边界，回收时用已核验的恢复点和包链，记录回收凭据后清掉其覆盖的共享队列载荷。READY 清单、摘要、消费记录与 checkpoint 保留；旧恢复点不能重新消费已回收的载荷。现有历史队列、生产机原始回包和本地封存源不在回收范围。
 
 代末证据在 `parent_endpoints_refs` 引用登记时的所有推理端点。原热切入口校对这些端点摘要及实例集合，读取已验收的父策略 step，发送两个 PEFT 文件和一份小清单。完整恢复归档由原训练侧保管，推理端依赖自己加载的基座。收齐推理实例的实际切换和缓存回执才发布下一代使用的策略。
+
+终态采样在原生产者释放租约后写入 `BOUNDARY-PROJECTION.json`。实验的 `boundary_handoff.anchor` / `boundary_handoff.candidate` 通过站点宏配置该清单 pin、源/目标 boot、目标本地 `staging_root`、允许的 `logical_roots`、传输字节预算及目标宿主的 `reader_uid`。沿用 `pg_anchor_handoff.py --experiment EXPERIMENT.json --site SITE.json relay boundary --arm anchor`；relay 配置提供 `source`、`destination`、本地 spool 和超时。接收完成后，启动器 `native_boundary_projections` 配置引用目标清单及相同根路径，逐项只读投影。已有同摘要文件及清单可重复读取，不触发模型调用。
