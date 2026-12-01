@@ -1,26 +1,17 @@
 """The base carries no local machine facts, and the guard cannot silently weaken.
 
-The scanner is loaded by path rather than imported from the package: it lives in
-``scripts/`` next to the CLI it protects, and the point of this test is to exercise
-that exact file, not a copy of its rules.
+The rules are imported from :mod:`tools.experiments.leak_scan` -- the same module
+the CLI and the sharded stage use.  A test that loaded a private copy of the rule
+set would pass while the guard the release actually runs had drifted.
 """
-import importlib.util
 import json
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
 
-
-def _load():
-    path = REPO / "scripts/experiments/check_local_leak.py"
-    spec = importlib.util.spec_from_file_location("check_local_leak", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-scanner = _load()
+from tools.experiments import leak_scan as scanner
 
 # The sample leaks this file plants are assembled from pieces rather than written out,
 # so that this file is itself clean under the guard it tests: a guard that has to be

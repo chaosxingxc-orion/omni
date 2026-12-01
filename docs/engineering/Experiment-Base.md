@@ -46,6 +46,56 @@ CPU 数据准备、分析、评分分别作为任务；NPU 任务只在依赖成
 
 共享盘状态不使用每秒 fsync 轮询；调度检查和状态发布分开。远程观测按既有 600 秒或终态事件执行，网络不可达不等于业务失败。
 
+## 分片 CPU stage（plan / run / merge / verify）
+
+前处理与审查这类 CPU 工作统一走同一个 stage 协议，实验不再各自写循环。协议在 `tools/experiments/stage.py`，固定入口是 `scripts/experiments/stage.py`：
+
+```bash
+python3 scripts/experiments/stage.py plan    --stage hash-audit --run-root R --root TREE --shards 16
+python3 scripts/experiments/stage.py run-all --stage hash-audit --run-root R [--jobs N] [--threads M]
+python3 scripts/experiments/stage.py merge   --stage hash-audit --run-root R
+python3 scripts/experiments/stage.py verify  --stage hash-audit --run-root R
+```
+
+一个 stage 只需声明五件事，不持有状态：`params(root, scopes)`（`--root` 如何变成冻结参数）、`keys(params)`（稳定字符串键，顺序无关，由驱动排序）、`record(key, params)`（单键的 JSON 记录，必须含 `key`）、`verify_record(key, record, params)`（回到输入重算，**不接受**记录自称的结果）、`report(records, params)`（整份折叠成答案，或返回 `None` 表示记录流本身就是答案）。
+
+两个声明决定怎么并行：`worker_kind` 为 `"thread"` 或 `"process"`——**按实测声明，不按代码形状猜**。`open`、`stat`、路径切片都持有解释器锁，所以“读很多小文件”的 stage 是 GIL 受限的：`hash-audit` 的 93% 文件小于 2 KiB，24 线程比单线程慢 1.7 倍，24 进程快 10.5 倍，因此它是 `process`。`folds` 为 `True` 时 `report` 需要看全部记录，merge 直接把流过的记录交给它，不再重读合并文件，为 `False` 时合并记录从不在内存里物化（百万级键的审查因此内存有界）。现有实现：`hash-audit`（`process`，不折叠）与 `leak-scan`（`process`，折叠）；回执里的 `workers` 字段记录当时的声明，`test_the_hash_audit_is_process_mapped` 阻止无测量改回 `thread`。
+
+不变量由 `tests/experiments/test_stage.py` 固定，改动 stage 必须保持：
+
+1. `shards=1` 的合并输出与今天逐字节一致；换 `shards` 不改合并结果，只改耗时。
+2. `plan()` 确定性：键先排序再按 `index % shards` 分配，不按目录枚举顺序，也不用连续块（否则一个目录的成本全压在一个分片上）。
+3. 每个分片独立 `dispatch_id`、`DISPATCH.json`、`RECEIPT.json`、输出目录；已跑过的分片不会静默重跑。
+4. 任一分片不是 `SUCCEEDED` 时 merge 拒绝整个 stage，不产出缺一片的文档；失败分片记 `UNKNOWN` 而非 `FAILED`，不自动重发。
+5. 所有写入经 `Store` 限制在 `run_root` 内，且 `run_root` 必须是已验证的本地文件系统：`local_run_root` 拒绝共享/网络/只读挂载，`stage.py` 与 `stage_bench.py` 都走它。
+
+`run-all` 每个分片一个进程，`--threads` 均分 `available_cpus()`（亲和掩码 ∩ cgroup 配额，不看 `nproc`），所以 `jobs * threads` 不超配额。`process` 型 stage 的批大小由计划键数推导（`min(256, items // (workers*8))`）：固定批大小会把“少量大文件”的分片压成一个任务而退化成串行，上限则防止大分片缓冲发不出去的记录。merge 只搬运各分片已写好的规范 JSON 行，按稳定键序交错，不重新编码，键以外的字节不解析；因此单分片时 `merged.jsonl` 与分片文件完全相同，摘要也只取决于分片内容、与完成先后无关。`verify` 用同一套 worker 机制重算每条记录（`verify_record` 就是“再算一遍 `record`”），父进程仍按文件序做键序检查、20 条不匹配上限与计数，所以答案与串行逐字节相同；默认宽度取 `min(available_cpus(), keys // 8)`，小计划不值得 fork。实测曲线与“改前/改后同摘要”的证据见[stage 并行曲线](../results/2026-11-19-stage-parallelism-curve.md)。
+
+`prepare` 的 artifact 核验保持串行，这是实测决定：它只 hash 配置显式声明的几十个文件，单文件 sha256 在本机 1.2 GiB/s，且大于 1 MiB 的 `immutable: true` 资产复用 stat 收据、不重算，所以并行省下的时间在噪声以下。这里没有“先并行再说”的余地——真要出现数百个 artifact 的配置，再按同一套 worker 机制映射，并附上改前/改后墙钟。
+
+新增 stage 只在 `STAGES` 注册表登记，不改驱动；需要新并行语义时改协议本身并补测试，不在实验里另起一套。
+
+## 模型适配器（`schema_version: 2`）
+
+配置里唯一还写死模型的地方是训练代码中的字面量：词表大小、LoRA 目标模式、冻结塔、decoder 层类与层数、processor 类、服务身份。这些现在由**每个模型一份 `ModelAdapter` 声明**提供，实验配置只写模型 id。
+
+```bash
+python3 scripts/experiments/model_adapter.py list
+python3 scripts/experiments/model_adapter.py describe qwen3-omni-30b-a3b-instruct
+python3 scripts/experiments/model_adapter.py check qwen3-omni-30b-a3b-instruct --checkpoint <本地权重目录>
+```
+
+九项能力各自是闭集字段（`tools/experiments/model_adapters/contract.py`）：`identity`（含 `trainable_prefix`）、`vocab_size`、`processor`、`load_trainable`、`lora_targets`（`include`/`exclude` 正则）、`frozen_modules`、`checkpointable_layers`（`pattern`/`count`）、`forward_contract`（`use_remove_padding`/`ulysses_parallel_size`/`param_dtype`/`reduce_dtype`/`mrope_section`）、`serving`（`engine`/`model`/`thinking`），外加声明的组件参数 `params`。要加新事实就改契约并补测试，不塞进已有字段——一个字段两种含义会让两个实验看起来相同。
+
+- **只声明，不执行**：契约不 import torch/transformers/peft/vllm，CPU-only 主机即可解析和比较，`test_the_adapters_import_without_a_model_runtime` 固定这一点。
+- **解析期查表**：`experiment.model` 在 `load_config` 里查显式注册表（`REGISTRY`，不扫目录），未注册 id 在写任何 run 目录前报错并列出已注册 id。`_template.py` 是不注册的复制模板，占位符永远不会被解析成“已批准的模型”。
+- **冻结进摘要**：适配器导出（canonical JSON）冻结为 `experiment.model_identity`（`adapter`/`digest`/`declaration`），改动任一声明事实都会改变 `config_sha256`，已准备实验因此拒绝复用——与“配置不能原位漂移”同一条纪律。`model_params` 被解析结果替换，不留在快照里，读 `CONFIG.json` 的人看到的是实际使用的事实。
+- **thinking 一致性**：`experiment.thinking` 必须与适配器声明一致，矛盾在解析期报错，不默默切换。
+- **v1 逐字节兼容**：`schema_version: 1` 的封存配置仍只要求 `experiment.model` 非空，不走注册表，也不接受 `model_params`；已封存证据不追改。
+- **`check` 只声称两个文件能证明的事**：从 `config.json` 与 `model.safetensors.index.json` 重算架构、model_type、thinker 词表、decoder 层数、`mrope_section`、冻结模块前缀和 LoRA 命中/排除；`processor`、`serving`、`load_trainable` 是运行时事实，报 `"ok": null` 并注明“不可从 checkpoint 文件推导”，不用绿勾冒充验证。对 `qwen3-omni-30b-a3b-instruct` 的 30B 权重实测 `mismatches: []`（0.14 s，只读）。
+
+**未实现（明确标记）**：计划里的“分层并行配额”（按组件声明并行度）**没有实现**，因为当前没有任何消费者读取它；交一个没人读的字段比缺字段更糟。计划列的其余字面量清除点（`implementation/worker_dp8.py`、`abi_probe.py`、`diagnostic_index.py` 及 6 处 `152064`）位于 `delivery/system-rl-transition-v1/jev-system-rl/implementation/`，不在本公共仓，迁移是独立后续轮次，本期**未完成**。
+
 ## 固定镜像与部署
 
 复用 [release 构建工具](../../docker/saea-base/release/README.md)，不在线升级基础依赖，不复制模型、数据或整棵历史工作目录到新实验。外部源码挂载只读，配置与数据只读，输出/日志/缓存/临时目录显式挂入获准共享根。

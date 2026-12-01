@@ -32,29 +32,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from tools.experiments import stage as stages
-from tools.experiments.local_runtime_storage import mount_for
 from tools.experiments.state import read_json
-
-
-def local_run_root(path):
-    """Refuse a run root that is shared, networked or read-only.
-
-    Shard output is hot state: on a shared mount every shard's writes contend for
-    the same network round trips, and on the affected hosts it is a policy
-    violation outright.  The check happens before the first byte rather than
-    after a long run.  Persistence of hot state is a separate gate
-    (``local_runtime_storage.require_training_storage``), which training calls.
-    """
-    resolved = Path(path).resolve()
-    record = mount_for(resolved, Path("/proc/self/mountinfo").read_text())
-    if record["filesystem"] in stages.SHARED_FILESYSTEMS:
-        raise stages.StageError(
-            f"run root must be local storage, found {record['filesystem']} at {record['mount']}: "
-            f"{resolved}; pass a local --run-root and keep shared mounts read-only")
-    if "ro" in record["options"].split(","):
-        raise stages.StageError(f"run root is read-only: {resolved}")
-    resolved.mkdir(parents=True, exist_ok=True)
-    return str(resolved)
 
 
 def _run_one(args):
@@ -73,18 +51,22 @@ def main(argv=None):
     parser.add_argument("--stage", required=True, help=f"one of {sorted(stages.STAGES)}")
     parser.add_argument("--run-root", required=True, help="local directory holding stage state")
     parser.add_argument("--root", help="plan: input tree for the stage")
+    parser.add_argument("--scope", action="append", dest="scopes",
+                        help="plan: repo-relative path to scan; repeatable (stage-specific)")
     parser.add_argument("--shards", type=int, default=1, help="plan: number of shards (default 1)")
     parser.add_argument("--shard", type=int, help="run: single shard index")
     parser.add_argument("--jobs", type=int, default=None,
                         help="run-all: parallel shard processes (default: one per shard, capped at CPUs)")
-    parser.add_argument("--threads", type=int, default=None, help="per-shard worker threads")
+    parser.add_argument("--threads", type=int, default=None,
+                        help="per-shard workers for run, or workers for verify")
     args = parser.parse_args(argv)
     try:
-        run_root = local_run_root(args.run_root)
+        run_root = stages.local_run_root(args.run_root)
         if args.command == "plan":
             if not args.root:
                 raise stages.StageError("plan needs --root")
-            result = stages.plan(args.stage, str(Path(args.root).resolve()), args.shards, run_root)
+            params = stages.stage_params(args.stage, str(Path(args.root).resolve()), args.scopes)
+            result = stages.plan(args.stage, params, args.shards, run_root)
         elif args.command == "run":
             if args.shard is None:
                 raise stages.StageError("run needs --shard")
@@ -94,7 +76,7 @@ def main(argv=None):
         elif args.command == "merge":
             result = stages.merge(args.stage, run_root)
         elif args.command == "verify":
-            result = stages.verify(args.stage, run_root)
+            result = stages.verify(args.stage, run_root, args.threads)
         else:
             directory = Path(run_root) / "stages" / args.stage
             result = {name.lower(): read_json(directory / name)

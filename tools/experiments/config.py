@@ -129,6 +129,43 @@ def _unique_pairs(pairs):
     return value
 
 
+def _resolve_model(experiment):
+    """Schema two: ``experiment.model`` names a registered adapter, resolved now.
+
+    The adapter's export is frozen into the configuration, so editing a declared
+    fact changes ``config_sha256`` and a prepared run refuses reuse -- the same
+    rule that already makes configuration drift a new experiment.  Resolving at
+    parse time is the point: an unregistered id fails before any state is written,
+    and the error lists what is registered.
+    """
+    from . import model_adapters
+    from .model_adapters import AdapterError
+    string(experiment["model"], "experiment.model")
+    frozen = experiment.pop("model_identity", None)
+    try:
+        adapter = model_adapters.resolve(experiment["model"])
+        params = adapter.resolve(experiment.pop("model_params", None))
+        described = model_adapters.describe(adapter.name, params)
+    except AdapterError as error:
+        raise ConfigError(f"experiment.model: {error}") from error
+    resolved = {"adapter": described["name"], "digest": described["digest"],
+                "declaration": described["adapter"]}
+    # A frozen CONFIG.json is parsed again by status/reconcile, so the snapshot has to
+    # be accepted on the way back in -- and compared, not trusted: an edited snapshot
+    # must not be able to name an adapter the configuration did not use.
+    if frozen is not None and canonical(frozen) != canonical(resolved):
+        raise ConfigError("experiment.model_identity: frozen declaration differs from the "
+                          f"registered adapter {adapter.name!r}; the run keeps its frozen values")
+    thinking = experiment["thinking"]
+    if (thinking is True or (isinstance(thinking, str) and thinking.lower() == "on")) \
+            != adapter.serving["thinking"]:
+        raise ConfigError(
+            f"experiment.thinking: {thinking!r} contradicts adapter {adapter.name!r}, "
+            f"which serves thinking {adapter.serving['thinking']}; "
+            "a thinking run needs its own adapter")
+    return {**experiment, "model_identity": resolved}
+
+
 def load_config(filename, local=None):
     """Parse one experiment configuration, optionally against a deployment profile.
 
@@ -143,8 +180,8 @@ def load_config(filename, local=None):
     except (OSError, ValueError) as error:
         raise ConfigError(f"cannot load config: {error}") from error
     object_keys(raw, {"schema_version", "storage", "release", "experiment", "execution", "tasks"}, set(), "config")
-    if type(raw["schema_version"]) is not int or raw["schema_version"] != 1:
-        raise ConfigError("schema_version must be integer 1")
+    if type(raw["schema_version"]) is not int or raw["schema_version"] not in (1, 2):
+        raise ConfigError("schema_version must be integer 1 or 2")
     storage = object_keys(raw["storage"], {"shared_root", "run_root"}, set(), "storage")
     variables = {"config_dir": str(source.parent)}
     profile = None
@@ -163,9 +200,19 @@ def load_config(filename, local=None):
     if not isinstance(release["image_digest"], str) or not IMAGE.fullmatch(release["image_digest"]):
         raise ConfigError("release.image_digest: immutable sha256 digest required")
     release["artifacts"] = artifacts(release.get("artifacts", []), "release.artifacts")
-    experiment = object_keys(cfg["experiment"], {"id", "model", "thinking", "dataset", "science"}, set(), "experiment")
+    experiment = object_keys(cfg["experiment"], {"id", "model", "thinking", "dataset", "science"},
+                             {"model_params", "model_identity"} if raw["schema_version"] == 2 else set(),
+                             "experiment")
     identifier(experiment["id"], "experiment.id")
-    string(experiment["model"], "experiment.model")
+    if raw["schema_version"] == 1:
+        # Version one only required a nonempty id.  It stays byte-identical so sealed
+        # configurations keep parsing; version two is what resolves the adapter.
+        string(experiment["model"], "experiment.model")
+    else:
+        experiment = _resolve_model(experiment)
+        # The frozen snapshot carries the resolved identity, not the request: a
+        # reader of CONFIG.json sees the facts the run actually used.
+        cfg["experiment"] = experiment
     if not (type(experiment["thinking"]) is bool or experiment["thinking"] in ("on", "off", "ON", "OFF")):
         raise ConfigError("experiment.thinking: expected boolean or on/off")
     if not isinstance(experiment["science"], dict):
