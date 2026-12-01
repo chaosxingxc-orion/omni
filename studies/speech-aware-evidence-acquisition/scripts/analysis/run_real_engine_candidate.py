@@ -118,7 +118,9 @@ def run(repo,data,name,out, runtime_config=None):
     from speech_aware_evidence_acquisition.core.experiment_assets import resolve_asset
     spec=json.loads(resolve_asset(repo, f'docs/readiness/{name}/candidate.json').read_bytes())
     from registered_workload import validate_workload, assert_execution_binding
-    rows=validate_workload(repo,data,name,spec)
+    from speech_aware_evidence_acquisition.core.flight.factory import load_external_runtime_config
+    overlay = load_external_runtime_config(runtime_config) if runtime_config is not None else None
+    rows=validate_workload(repo,data,name,spec,**({'runtime_overlay':overlay} if overlay else {}))
     assert_execution_binding(spec, repo=repo)
     if os.environ.get('SAEA_DEPLOYMENT_PROFILE')!=spec['profile']:raise ValueError('candidate topology differs')
     cells=load_campaign_cells(repo,name);cell,=cells

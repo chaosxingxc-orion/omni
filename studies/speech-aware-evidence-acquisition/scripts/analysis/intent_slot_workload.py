@@ -242,10 +242,10 @@ class NodeWorkload(PairWorkload):
         exp['stage3_measurement'].update(rows=self.ROWS,read_roster=roster['roster_id'],claims_benefit=False,expected_effect_pp=0,note=base['what_this_is'])
         return base,exp,roster,checked['view'],binding
 
-def validate(repo,data,name,spec,exp,view):
+def validate(repo,data,name,spec,exp,view,runtime_overlay=None):
     job=NodeWorkload(spec['job_config'])
     if spec['material']!=job.config['material']:raise ValueError('node material differs')
-    return job.validate(repo,data,name,spec,exp,view)
+    return job.validate(repo,data,name,spec,exp,view,**({'runtime_overlay':runtime_overlay} if runtime_overlay is not None else {}))
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('mode',choices=['stage','verify-stage','prepare','register'])

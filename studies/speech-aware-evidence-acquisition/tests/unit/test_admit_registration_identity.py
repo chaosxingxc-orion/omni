@@ -68,3 +68,21 @@ def test_invalid_reader_label_rejected_before_admission_side_effects(tmp_path, m
         m.admit(tmp_path, tmp_path/'data', 'candidate')
     assert not (package/'root-admission-draft-v1.json').exists()
     assert not (tmp_path/'data').exists()
+
+
+def test_registration_identity_applies_runtime_overlay(tmp_path, monkeypatch):
+    import hashlib
+    from speech_aware_evidence_acquisition.core import config
+    from speech_aware_evidence_acquisition.core.flight.runtime_overlay import apply_runtime_overlay
+    from collections import namedtuple
+    composed = namedtuple('Composed', 'values config_hash fragments')
+    plain = composed({'arm':'test-arm'}, 'a'*64, {})
+    monkeypatch.setattr(config, 'compose', lambda *args, **kwargs: plain)
+    overlay = {'request_pipeline': {'enabled': False}, '_external_runtime_config': {'path': '/config/runtime.json', 'sha256':'b'*64}}
+    values = apply_runtime_overlay(plain.values, overlay)
+    digest = hashlib.sha256(json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    candidate = {'composed_config_hash':digest, 'protocol_hash':config.protocol_hash(digest,'test-arm','s'*64), 'split_identity_hash':'s'*64}
+    cell={'model_fragment':'model','dataset_fragment':'dataset','baseline_fragment':'baseline'}
+    m.verify_registration_identity(tmp_path, 'candidate', candidate, cell, data=tmp_path, runtime_overlay=overlay)
+    with pytest.raises(ValueError, match='registration'):
+        m.verify_registration_identity(tmp_path, 'candidate', candidate, cell, data=tmp_path)
