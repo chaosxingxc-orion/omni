@@ -5,6 +5,10 @@ import json
 from pathlib import Path
 
 
+FULL_TEST_ROSTER_SHA256 = 'b925e90ab99727e7d0ff9fc4ec6b7c91a0d86bff0a5b0a4746b9cc98237b19c3'
+FULL_TEST_COUNT = 13078
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -30,7 +34,7 @@ def evaluate(roster, rows, exceptions):
             if not isinstance(entry.get(key), str) or not entry[key].strip():
                 raise ValueError('confirmed exception requires evidence and downstream assessment')
         exc[sid] = entry
-    supplied = correct = valid = nonexception_correct = recovered = 0
+    supplied = first = correct = valid = nonexception_correct = recovered = 0
     for sid in ids:
         r = by_id[sid]
         gold, supply, indices = r['gold'], r['supply'], r['output_indices']
@@ -41,6 +45,7 @@ def evaluate(roster, rows, exceptions):
               and all(type(i) is int and 1 <= i <= len(supply) for i in indices) and len(indices) == len(set(indices)))
         has = gold in supply
         hit = ok and gold in [supply[i-1] for i in indices]
+        first += ok and gold == supply[indices[0] - 1]
         supplied += has
         valid += ok
         correct += hit
@@ -52,6 +57,7 @@ def evaluate(roster, rows, exceptions):
             recovered += state is True
     n = len(ids)
     return {'total': n, 'supply': {'correct': supplied, 'total': n},
+            'p_top1': {'correct': first, 'total': n},
             'p_top3': {'correct': correct, 'total': n},
             'conditional_retention': {'correct': correct, 'total': supplied},
             'valid_output': {'valid': valid, 'total': n, 'all_valid': valid == n},
@@ -126,6 +132,7 @@ def main():
     p.add_argument('--roster', required=True, type=Path)
     p.add_argument('--roster-sha256', required=True)
     p.add_argument('--expected-count', required=True, type=int)
+    p.add_argument('--official-test', action='store_true', help='verify official full TEST roster identity')
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument('--rows', type=Path, help='private sealed normalized result JSON array')
     source.add_argument('--checkpoint', type=Path, help='sealed ranked-index JSONL checkpoint')
@@ -136,9 +143,12 @@ def main():
     p.add_argument('--exceptions', required=True, type=Path, help='private confirmed exception JSON array')
     p.add_argument('--out', required=True, type=Path)
     a = p.parse_args()
-    if digest(a.roster) != a.roster_sha256:
+    roster_sha256 = digest(a.roster)
+    if roster_sha256 != a.roster_sha256:
         raise ValueError('roster pin mismatch')
     roster = json.loads(a.roster.read_text())
+    if a.official_test and (roster_sha256 != FULL_TEST_ROSTER_SHA256 or a.expected_count != FULL_TEST_COUNT):
+        p.error('official TEST requires the fixed roster of 13078 recordings')
     if len(roster_ids(roster)) != a.expected_count:
         raise ValueError('roster count mismatch')
     inputs = {'roster_sha256': a.roster_sha256, 'exceptions_sha256': digest(a.exceptions)}
@@ -155,6 +165,8 @@ def main():
         rows = json.loads(a.rows.read_text())
         inputs['rows_sha256'] = digest(a.rows)
     result = evaluate(roster, rows, json.loads(a.exceptions.read_text()))
+    if a.official_test:
+        result['evaluation_population'] = 'official-test-full'
     result['inputs'] = inputs
     if a.normalized_out:
         with a.normalized_out.open('x') as f:

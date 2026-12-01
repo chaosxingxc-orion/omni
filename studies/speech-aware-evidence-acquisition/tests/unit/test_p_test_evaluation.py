@@ -22,6 +22,7 @@ def test_denominators_and_failures():
     ]
     result = m.evaluate(roster, rows, [])
     assert result['supply'] == {'correct': 3, 'total': 4}
+    assert result['p_top1'] == {'correct': 1, 'total': 4}
     assert result['p_top3'] == {'correct': 1, 'total': 4}
     assert result['conditional_retention'] == {'correct': 1, 'total': 3}
     assert result['valid_output']['valid'] == 3
@@ -92,3 +93,18 @@ def test_cli_writes_parseable_json(tmp_path):
         assert json.load(f)['acceptance'] is True
     with rows.open() as f:
         assert len(json.load(f)) == 1
+
+
+def test_official_test_uses_locked_roster_and_refuses_subset(tmp_path):
+    roster = path.parents[2] / 'docs/receipts/rosters/slurp-test-full-13078-v1.json'
+    assert hashlib.sha256(roster.read_bytes()).hexdigest() == m.FULL_TEST_ROSTER_SHA256
+    assert len(m.roster_ids(json.loads(roster.read_bytes()))) == m.FULL_TEST_COUNT
+    subset = tmp_path / 'subset.json'
+    subset.write_text('{"sample_ids":["slurp:test:fixture"]}')
+    output = tmp_path / 'report.json'
+    result = subprocess.run([sys.executable, str(path), '--official-test', '--roster', str(subset),
+        '--roster-sha256', hashlib.sha256(subset.read_bytes()).hexdigest(), '--expected-count', '1',
+        '--rows', str(tmp_path/'not-read.json'), '--exceptions', str(tmp_path/'not-read.json'),
+        '--out', str(output)], capture_output=True, text=True)
+    assert result.returncode == 2 and 'fixed roster of 13078' in result.stderr
+    assert not output.exists()

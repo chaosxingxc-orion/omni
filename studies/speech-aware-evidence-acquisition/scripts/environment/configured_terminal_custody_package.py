@@ -279,7 +279,7 @@ def validate_compiler_template(cfg):
 
     fields = {'schema', 'mode', 'repo', 'data', 'output', 'assets_manifest', 'candidate',
               'plan', 'fragments', 'target', 'dispatch', 'width', 'supply', 'terminal', 'admission'}
-    native.require(isinstance(cfg, dict) and set(cfg) - {'lineage_assets_manifest', 'execution_mode'} == fields and
+    native.require(isinstance(cfg, dict) and set(cfg) - {'lineage_assets_manifest', 'execution_mode', 'require_complete_terminal_custody'} == fields and
                    cfg['schema'] == 'saea-checkpoint-successor-compiler-v1' and
                    cfg['mode'] == 'finalize', 'exact compiler schema required')
     native.validate_execution_mode(cfg)
@@ -412,8 +412,8 @@ def build(config):
                     'lock': config['compiler']['lock']}
         audit_terminal = copy.deepcopy(terminal)
         audit_terminal['evidence'][0]['path'] = str(stage / 'index.json')
-        result = validate_terminal_custody(cfg={'repo': config['repo'], 'target': config['target'], 'terminal': audit_terminal},
-                                           candidate=candidate, plan=plan, data=Path(config['data']))
+        audit_config = {**compiler, 'terminal': audit_terminal}
+        result = validate_terminal_custody(cfg=audit_config, candidate=candidate, plan=plan, data=Path(config['data']))
         if scan(roots) != before:
             raise ValueError('inventory changed during package generation')
         for p in evidence + [config['candidate'], config['plan'], config['bridge'], config['compiler']['template']]:

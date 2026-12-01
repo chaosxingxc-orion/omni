@@ -10,7 +10,7 @@ from pathlib import Path
 
 from speech_aware_evidence_acquisition.core.attempts import AttemptStore
 from speech_aware_evidence_acquisition.core.contact_journal import ContactJournal
-from speech_aware_evidence_acquisition.core.row_checkpoint import read_checkpoint
+from speech_aware_evidence_acquisition.core.row_checkpoint import read_checkpoint, summarize_trace_lines
 
 
 def inspect_generation(*, data_root, plan, arm, source_root=None):
@@ -393,6 +393,7 @@ def inspect_natural_drain(*, observation, attempt, plan_sha256, attempt_sha256,
 def validate_terminal_custody(*, cfg, candidate, plan, data):
     """Verify pinned, settled raw-speech predecessor custody without writes.
 
+    Complete custody additionally reconciles every roster row and paid contact.
     This authenticates recorded evidence, not current remote process liveness;
     the launcher must recheck the real guard, lease, and deployment at startup.
     """
@@ -442,6 +443,10 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
     if candidate['attempt_id'] not in expected:
         raise ValueError('candidate root missing from ancestor declarations')
     ancestors = index['ancestors']
+    seal_only = cfg.get('require_complete_terminal_custody', False)
+    if type(seal_only) is not bool or (seal_only and
+            (cfg.get('execution_mode') != 'seal-only' or len(declarations) != 1)):
+        raise ValueError('complete terminal audit requires seal-only and one checkpoint predecessor')
     if (len(ancestors) != len(expected) or any(not isinstance(a, dict) for a in ancestors)
             or {a.get('attempt_id') for a in ancestors} != set(expected)):
         raise ValueError('ancestor set differs from resume declarations')
@@ -679,6 +684,7 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
             if contact_canonical(comparable_request(payload)) not in fitted.get(key, []):
                 raise ValueError('observed generation lacks matching successful FIT')
         incomplete_rows, native_keepable = {}, 0
+        observed_in_checkpoint = set()
         for row in doc.rows:
             if row.sample_id not in ids:
                 raise ValueError('checkpoint sample outside registered roster')
@@ -696,7 +702,9 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
                 incomplete_rows[row.sample_id] = defect
                 continue
             if defect is None:
-                requests, responses = {}, {}
+                requests, responses, costs = {}, {}, {}
+                if seal_only and row.cost != summarize_trace_lines(row.trace_lines):
+                    raise ValueError('checkpoint row cost differs from trace')
                 for record in trace_records:
                     channel, record_id, payload = record['channel'], record['record_id'], record['payload']
                     if channel == 'MODEL_REQUEST' and record_id.endswith('/request'):
@@ -709,8 +717,15 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
                         if rid in responses:
                             raise ValueError('checkpoint trace duplicate response')
                         responses[rid] = payload
+                    elif seal_only and channel == 'COST' and record_id.endswith('/cost'):
+                        rid = record_id[:-len('/cost')]
+                        if rid in costs:
+                            raise ValueError('checkpoint trace duplicate contact cost')
+                        costs[rid] = payload
                 if set(requests) != set(responses):
                     raise ValueError('checkpoint trace request/response mismatch')
+                if seal_only and set(costs) != set(requests):
+                    raise ValueError('checkpoint contact costs do not match requests')
                 for rid, request in requests.items():
                     contact = journal.inspect(rid)
                     if (contact['state'] != 'observed'
@@ -731,6 +746,18 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
                             or responses[rid].get('response_text_sha256') != hashlib.sha256(text.encode('utf-8')).hexdigest()
                             or responses[rid].get('usage') != usage):
                         raise ValueError('checkpoint response text or usage differs from journal')
+                    if seal_only:
+                        expected_cost = {
+                            'calls': 1, 'audio_seconds': contact['intent']['payload']['audio_seconds'],
+                            'latency_seconds': contact['response']['latency_seconds'],
+                            'prompt_tokens': usage.get('prompt_tokens', 0),
+                            'completion_tokens': usage.get('completion_tokens', 0),
+                        }
+                        if rid in observed_in_checkpoint or any(
+                                type(costs[rid].get(key)) not in (int, float) or costs[rid][key] != value
+                                for key, value in expected_cost.items()):
+                            raise ValueError('checkpoint contact cost or ownership differs from journal')
+                        observed_in_checkpoint.add(rid)
                 rid = output.get('request_id')
                 if rid in requests:
                     contact = journal.inspect(rid)
@@ -745,6 +772,8 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
                     try:
                         delivery = validate_native_episode_delivery_receipt(output['native_episode_receipt'])
                         disposition = delivery.terminal_disposition
+                        if seal_only and output.get('text') != '':
+                            raise ValueError('derived terminal abstention must remain empty')
                         if delivery.kind == 'context-abstention':
                             derived = native_context_abstention_records(sample_id=row.sample_id, disposition=disposition)
                         elif delivery.kind == 'abstention':
@@ -775,6 +804,11 @@ def validate_terminal_custody(*, cfg, candidate, plan, data):
                     except (KeyError, TypeError, ValueError) as error:
                         raise ValueError('checkpoint derived output identity differs') from error
                 native_keepable += 1
+        if seal_only:
+            if doc.torn_tail_bytes or incomplete_rows or {row.sample_id for row in doc.rows} != set(ids):
+                raise ValueError('seal-only checkpoint does not close the full registered roster')
+            if observed.get('not_sent_requests') or observed_in_checkpoint != set(observed['observed_requests']):
+                raise ValueError('seal-only checkpoint does not cover the settled contact ledger')
         results.append({'generation': observed, 'fit':fit, 'checkpoint_sha256':doc.sha256,
                         'checkpoint_complete_rows':doc.complete_rows, 'checkpoint_native_keepable_rows':native_keepable,
                         'checkpoint_incomplete_rows':incomplete_rows, 'lease_session_id':lease.get('session_id')})

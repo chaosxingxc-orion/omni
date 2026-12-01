@@ -571,13 +571,16 @@ def execute(config_path):
 def validate_execution_mode(cfg):
     mode = cfg.get('execution_mode', 'generation')
     require(mode in ('generation', 'seal-only'), 'invalid successor execution mode')
+    complete = cfg.get('require_complete_terminal_custody', False)
+    require(type(complete) is bool and (not complete or (mode == 'seal-only' and cfg.get('mode') == 'finalize')),
+            'complete terminal audit requires seal-only finalization')
     return mode
 
 
 def _execute(cfg):
     fields = {'schema', 'mode', 'repo', 'data', 'output', 'assets_manifest', 'candidate',
               'plan', 'fragments', 'target', 'dispatch', 'width', 'supply'}
-    require(isinstance(cfg, dict) and set(cfg) - {'lineage_assets_manifest', 'execution_mode'} == (fields | ({'terminal', 'admission'} if cfg.get('mode') == 'finalize' else set())) and
+    require(isinstance(cfg, dict) and set(cfg) - {'lineage_assets_manifest', 'execution_mode', 'require_complete_terminal_custody'} == (fields | ({'terminal', 'admission'} if cfg.get('mode') == 'finalize' else set())) and
             cfg['schema'] == 'saea-checkpoint-successor-compiler-v1', 'exact compiler schema required')
     require(cfg['mode'] in ('prepare', 'finalize'), 'invalid compiler mode')
     validate_execution_mode(cfg)

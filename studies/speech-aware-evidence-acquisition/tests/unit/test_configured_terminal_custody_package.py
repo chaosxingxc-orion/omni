@@ -331,6 +331,14 @@ def test_full_terminal_fixture(tmp_path, external_receipt):
     assert result['ancestors'][0]['checkpoint_native_keepable_rows'] == 2
     assert result['ancestors'][0]['checkpoint_incomplete_rows'] == {}
 
+    cfg['execution_mode'] = 'seal-only'
+    cfg['require_complete_terminal_custody'] = True
+    candidate = {'run_id': source_plan.run_id, 'attempt_id': source_plan.attempt_id}
+    with pytest.raises(ValueError, match='contact costs do not match'):
+        validate_terminal_custody(cfg=cfg, candidate=candidate, plan=plan_doc, data=data)
+    cfg.pop('execution_mode')
+    cfg.pop('require_complete_terminal_custody')
+
     if external_receipt:
         omitted = copy.deepcopy(cfg)
         manifest_pin = bridge['evidence']['producer_assets']['manifest']
@@ -347,6 +355,38 @@ def test_full_terminal_fixture(tmp_path, external_receipt):
             item['files'] = {p.relative_to(root).as_posix():digest(p.read_bytes()) for p in root.rglob('*') if p.is_file()}
         put(index,{'schema':'saea-checkpoint-terminal-custody-v1','ancestors':[ancestor],'inventory':inventory})
         cfg['terminal']['evidence'][0] = pin(index)
+    # A sealed audit needs costs for both actually observed contacts.
+    original_checkpoint = checkpoint.read_bytes()
+    for tamper in (False, True):
+        checkpoint.unlink()
+        complete = RowCheckpointWriter(checkpoint.parent, source_plan.run_id, source_plan.attempt_id, identity=header)
+        for request in (payload, payload2):
+            rid = request['request_id']
+            cost = {'calls': 1, 'audio_seconds': request['audio_seconds'], 'latency_seconds': 0.1,
+                    'prompt_tokens': 5 if tamper and rid == 'request' else 4, 'completion_tokens': 0}
+            trace = [{'channel': 'MODEL_REQUEST', 'record_id': rid+'/request',
+                      'payload': {'payload': request, 'payload_sha256': digest(canonical(request))}},
+                     {'channel': 'MODEL_RESPONSE', 'record_id': rid+'/response', 'payload': response_trace},
+                     {'channel': 'COST', 'record_id': rid+'/cost', 'payload': cost}]
+            complete.append_row(sample_id=request['sample_id'], complete=True,
+                output_rows=[{'sample_id': request['sample_id'], 'request_id': rid,
+                              'request_sha256': digest(canonical(request)), 'response_sha256': digest(response_bytes)}],
+                trace_lines=[json.dumps(record) for record in trace])
+        complete.close()
+        ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
+        cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(checkpoint.read_bytes()); reseal()
+        cfg.update(execution_mode='seal-only', require_complete_terminal_custody=True)
+        if tamper:
+            with pytest.raises(ValueError, match='contact cost or ownership differs'):
+                audit()
+        else:
+            assert audit()['ancestors'][0]['checkpoint_native_keepable_rows'] == 2
+    cfg.pop('execution_mode')
+    cfg.pop('require_complete_terminal_custody')
+    checkpoint.write_bytes(original_checkpoint)
+    ancestor['checkpoint'] = pin(checkpoint); cfg['terminal']['evidence'][2] = pin(checkpoint)
+    cfg['terminal']['resume_from']['checkpoint_sha256'] = digest(original_checkpoint); reseal()
+
     response_path = journal._path('request', 'response')
     response_blob = response_path.read_bytes()
     response_path.unlink(); reseal()

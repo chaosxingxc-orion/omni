@@ -370,3 +370,13 @@ def test_invalid_execution_mode_refused(case, mode):
     with pytest.raises(ValueError, match='execution mode'):
         run()
     assert not (tmp/'output').exists()
+
+
+def test_complete_custody_only_enabled_for_seal_only_finalization():
+    for cfg in ({'mode': 'finalize', 'require_complete_terminal_custody': True},
+                {'mode': 'prepare', 'execution_mode': 'seal-only', 'require_complete_terminal_custody': True},
+                {'mode': 'finalize', 'execution_mode': 'seal-only', 'require_complete_terminal_custody': 'true'}):
+        with pytest.raises(ValueError, match='complete terminal audit requires seal-only finalization'):
+            compiler.validate_execution_mode(cfg)
+    assert compiler.validate_execution_mode({'mode': 'finalize', 'execution_mode': 'seal-only',
+                                             'require_complete_terminal_custody': True}) == 'seal-only'
