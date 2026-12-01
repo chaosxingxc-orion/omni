@@ -1,0 +1,5 @@
+# Task geometry 交付核验
+
+封存实验源码提交 `80890bdc31cd542bef5f66d0c91c92ab026e2b06`，交付基线为本地 publication main `4462f6977fa25be89138bc9dda487824ae90b0a3`；可合入提交 `2f08b74e22e63f0d81f09d99c156707ebaa3ee9c`。适配只替换缺失的 C 分析模块依赖：读取、SHA 分别使用主树已有的 `question_bank_selection_cli.read`、`question_bank_selection.digest`，保留原子 JSON 写入的同一实现。分析规则、排序及单测未改；增加公开参数说明。读取实现等价；哈希分块大小不同但 SHA-256 算法与结果相同。原运行与结果未重算或改写。
+
+基于交付提交完整 study 的 `git archive`，在 npu2 固定 `saea-base:20261027` 容器、只读挂载、`PYTHONPATH` 指向归档源码运行已有 `tests/unit/test_task_geometry_mask.py`：1 passed。archive SHA-256 `b9911672c432bf5607430099fe92303046af2c55f0f03f420728e37f5a771499`；镜像 ID `sha256:ebd6a3c104fc76f63b5843429bfa9a398428cfa4e1ca4de0ea9d36c15b19b5ef`。该测试验证导入及 mask 行为，未再次执行封存的完整 1080 排序评分。交付源码 SHA-256 `91c7174693236c85bd02493e52d1569b17fdd4d4f252acb10dfab291b3363ce1`；主树依赖 CLI `3c5086db861e76632c062fdbff9807f0ab2f5a7dc5a2ebb582e035a562eb8723`，selection `9988fa63ed85cb0552812371db536b580fcff20a9500249dcca6d16882c9b6b8`。测试树相对上述 main 基线仅含该提交的两个代码/测试文件和使用 README；不含 C 的分析模块。
