@@ -222,7 +222,7 @@ def archive_transport(config,directory,plan):
         def finish(graph):
             complete_ref=pin(completed)
             write(state/'ARCHIVE-VERIFIED.json',dict(complete_ref=complete_ref,source_removed=False))
-            if queue is not None:
+            if queue is not None and not queue.get('retain_payload', False):
                 marker=state/'QUEUE-RETIRED.json'
                 if not marker.exists():
                     reclaimed=retire_finite_queue(config,plan,graph,complete_ref,objects)
@@ -250,7 +250,13 @@ def archive_transport(config,directory,plan):
                     require(target.is_absolute() and target==target.resolve() and type(seq) is int and seq>=0 and
                             q['run']==run_id and spec['full_checkpoint'] is True,'invalid finite archive boundary')
                     write(state/'RESIDENT-CALL.json',dict(sequence=seq,target=str(target)))
-                    args=['python3','-B',str(target/'pull_closed.py'),str(target/'hot/resident/results'/f'{seq:06d}'),
+                    if queue is not None and queue.get('retain_payload', False):
+                        # Bounded runs may have no deployed queue reader. Use
+                        # this archive release's same closed-result reader.
+                        reader = ['-c', (HERE/'pull_closed.py').read_text()]
+                    else:
+                        reader = [str(target/'pull_closed.py')]
+                    args=['python3','-B',*reader,str(target/'hot/resident/results'/f'{seq:06d}'),
                           str(spec['max_bytes']),'--formal-resident','--owner='+run_id]
                 else:
                     code=(HERE/'pull_closed.py').read_text()
@@ -264,6 +270,10 @@ def archive_transport(config,directory,plan):
         restore_locations(verified)
         manifest=read(verified/'WIRE-MANIFEST.json');validate_manifest(manifest)
         require(manifest['closure']['source_boot']==source_boot,'archive closure source boot drift')
+        if queue is not None:
+            seq=plan['job']['task']['finite_boundary']['sequence']
+            expected=Path(plan['target'])/'hot/resident/results'/f'{seq:06d}'/'CLOSED.json'
+            require(manifest['closure']['closed_path']==str(expected),'finite archive target or boundary differs')
         logical=read(verified/'LOCATION-MAP.json')
         by_hash={ref['sha256']:Path(logical[ref['path']]) for ref in manifest['files'].values()}
         copied=0;reused=0
@@ -295,9 +305,13 @@ def bind_finite_queue(config,experiment,generation_ref):
             Path(roles['archive']['archive_root'])==Path(config['archive']['root'])/'archives/finite-packages',
             'checkpoint archive and finite experiment differ')
     config=dict(config,archive=dict(config['archive']))
-    config['archive']['finite_queue']=dict(generation_ref=generation_ref,settings_ref=roles['settings_ref'],
-        tail=experiment['consumer']['tail'],archive_min_free_bytes=roles['archive_min_free_bytes'],
-        guard=roles['archive']['retention_guard'])
+    queue = dict(generation_ref=generation_ref, settings_ref=roles['settings_ref'],
+                 tail=experiment['consumer']['tail'], archive_min_free_bytes=roles['archive_min_free_bytes'])
+    if flow.g.get('queue_retention') == 'after_archived_checkpoint':
+        queue['guard'] = roles['archive']['retention_guard']
+    else:
+        queue['retain_payload'] = True
+    config['archive']['finite_queue'] = queue
     return config,flow
 
 
@@ -307,7 +321,7 @@ def watch_finite(experiment,provenance,directory):
     import re
     import shlex
     import subprocess
-    from finite_closed_pull import ensure_registration
+    from finite_closed_pull import ensure_registration, registered_settings
     from package_flow import archive_headroom
     from package_roles import require_local
     from stream_cursor import StreamCursor
@@ -329,33 +343,44 @@ def watch_finite(experiment,provenance,directory):
     require(registered['plan']==identity(experiment['producer_plan']) and
             registered['generation']==identity(read(generation_ref)) and registered['provenance']==provenance,
             'checkpoint watcher generation must match the original registration')
-    deployment=experiment['consumer']['deployment'];target=Path(deployment['bundle'])
+    from dependencies import local_path, register_locations
+    settings = roles['settings_ref']
+    if 'closed_pull' in archive and not local_path(settings['path']).is_file():
+        register_locations({settings['path']: str(registered_settings(experiment, root))})
+    deployment=experiment['consumer']['deployment'];initial=Path(deployment['bundle'])
     source_boot=deployment['boot_id'];run_id=experiment['producer_plan']['run']
     host=checkpoint['host']
-    require(host=='npu' and source_boot!=current_boot() and target.is_absolute() and '..' not in target.parts
-            and re.fullmatch(r'[a-z0-9][a-z0-9.-]+',target.name),'wrong checkpoint owner binding')
+    require(host=='npu' and source_boot!=current_boot() and initial.is_absolute() and '..' not in initial.parts
+            and re.fullmatch(r'[a-z0-9][a-z0-9.-]+',initial.name),'wrong checkpoint owner binding')
     config=dict(run_id=run_id,output_root=str(directory),
                 archive=dict(client,full_checkpoint=True,local_staging_bytes=checkpoint['local_staging_bytes'],
                              max_bytes=checkpoint['max_bytes'],timeout_seconds=checkpoint['timeout_seconds'],
                              checkpoint_cache_root=str(directory/'inventory')))
     config,flow=bind_finite_queue(config,experiment,generation_ref)
     cursor=StreamCursor(flow,read(roles['settings_ref']),tail=experiment['consumer']['tail'])
-    require(flow.g.get('queue_retention')=='after_archived_checkpoint','retirement is not configured for this generation')
-    guard=Path(archive['retention_guard'])
-    require(guard==guard.resolve() and guard.is_file() and guard.is_relative_to(hot)
-            and guard!=Path(archive['guard']),'retention requires its own provisioned local guard')
+    owner_registration_ref=generation_ref
+    owner_generation=flow.g['generation']
+    if owner_generation>0:
+        ownership=checkpoint.get('initial_owner')
+        require(isinstance(ownership,dict) and set(ownership)=={'bundle','generation_ref'},
+                'successor checkpoint watcher requires the original consumer claim')
+        initial=Path(ownership['bundle'])
+        owner_registration_ref=ownership['generation_ref']
+        original=read(owner_registration_ref)
+        require(original['generation']==0 and all(original[k]==flow.g[k] for k in ('run','stream'))
+                and initial.is_absolute() and initial==initial.resolve() and '..' not in initial.parts
+                and re.fullmatch(r'[a-z0-9][a-z0-9.-]+',initial.name),
+                'successor checkpoint watcher changed the original consumer lineage')
+        owner_generation=0
+    queue = config['archive']['finite_queue']
+    if not queue.get('retain_payload', False):
+        guard=Path(queue['guard'])
+        require(guard==guard.resolve() and guard.is_file() and guard.is_relative_to(hot)
+                and guard!=Path(archive['guard']),'retention requires its own provisioned local guard')
     deadline=archive['deadline_epoch'];poll=checkpoint['poll_seconds']
     require(poll>0 and checkpoint['timeout_seconds']>0 and deadline>time.time(),'invalid checkpoint watcher lifetime')
-    # A single bounded stat probe reads only the exact configured result names.
-    remote="""import json,sys
-from pathlib import Path
-root=Path(sys.argv[1])
-if Path('/proc/sys/kernel/random/boot_id').read_text().strip()!=sys.argv[2]:
-    raise ValueError('checkpoint source boot changed')
-seq=int(sys.argv[3]); hot=root/'hot'
-closed=(hot/'resident/results'/f'{seq:06d}'/'CLOSED.json').is_file()
-print(json.dumps(dict(closed=closed,exited=(hot/'EXIT.json').is_file())))
-"""
+    remote=(HERE/'pull_closed.py').read_text()
+    series=identity([run_id,flow.g['stream'],owner_generation])
     directory.mkdir(exist_ok=True)
     with (directory/'watch.guard').open('ab') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -363,26 +388,45 @@ print(json.dumps(dict(closed=closed,exited=(hot/'EXIT.json').is_file())))
             if (ordinal+1)%cursor.every and ordinal+1!=cursor.size:continue
             sequence=cursor.first+ordinal
             name=f'finite-{sequence:06d}';state=directory/name
-            plan=dict(task_identity=name,host=host,target=str(target),job=dict(source_boot=source_boot,
-                task=dict(finite_boundary=dict(sequence=sequence,run=run_id))))
-            marker=state/'archive/QUEUE-RETIRED.json'
+            marker_name='ARCHIVE-VERIFIED.json' if queue.get('retain_payload', False) else 'QUEUE-RETIRED.json'
+            marker=state/'archive'/marker_name
+            complete=Path(client['root'])/'archives'/run_id/name/'COMPLETE.json'
             if marker.is_file():
                 previous=read(marker)
-                complete=read(previous['complete_ref'])
-                require(complete['intent']['run_id']==run_id and complete['intent']['task_identity']==name and
-                        complete['intent']['finite_queue']==config['archive']['finite_queue'],
-                        'prior queue retirement belongs to a different run or task')
+                require(previous['complete_ref']['path']==str(complete),
+                        'prior finite archive verification points outside the configured boundary')
+                intent=read(previous['complete_ref'])['intent']
+                require(intent['run_id']==run_id and intent['task_identity']==name
+                        and intent['source_boot']==source_boot and intent['finite_queue']==queue,
+                        'prior finite archive verification belongs to a different boundary')
                 continue
-            complete=Path(client['root'])/'archives'/run_id/name/'COMPLETE.json'
+            saved=state/'archive/ARCHIVE-INTENT.json'
+            previous=(read(complete)['intent'] if complete.is_file() else read(saved) if saved.is_file() else None)
+            target=Path(previous['source_target']) if previous is not None else initial
+            if previous is not None:
+                require(previous['run_id']==run_id and previous['task_identity']==name
+                        and previous['source_boot']==source_boot and previous['finite_queue']==queue,
+                        'prior finite archive intent belongs to a different boundary')
             while not complete.is_file() and not (state/'archive/closed-return.tar').is_file():
                 remaining=deadline-time.time()
                 require(remaining>0,'checkpoint watcher deadline; keep queue and source')
-                command=shlex.join(['python3','-B','-c',remote,str(target),source_boot,str(sequence)])
+                command=shlex.join(['python3','-B','-c',remote,'--finite-archive-boundary',str(initial),source_boot,
+                                    owner_registration_ref['sha256'],flow.key,series,run_id,str(sequence)])
                 status=json.loads(subprocess.check_output(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8',
                     host,command],timeout=min(remaining,checkpoint['timeout_seconds'])))
-                if status['closed']:break
+                if status['closed']:
+                    resolved=Path(status['target'])
+                    require(previous is None or resolved==target,'prior archive intent names another owner')
+                    target=resolved
+                    break
                 require(not status['exited'],'resident stopped before the next checkpoint; keep queue and source')
                 time.sleep(min(poll,max(0,deadline-time.time())))
+            require(target.parent==initial.parent and re.fullmatch(r'[a-z0-9][a-z0-9.-]+',target.name),
+                    'invalid resolved archive owner')
+            require(previous is not None or not (state/'archive/closed-return.tar').exists(),
+                    'staged checkpoint has no durable archive intent')
+            plan=dict(task_identity=name,host=host,target=str(target),job=dict(source_boot=source_boot,
+                task=dict(finite_boundary=dict(sequence=sequence,run=run_id))))
             archive_transport(config,state,plan)
 
 

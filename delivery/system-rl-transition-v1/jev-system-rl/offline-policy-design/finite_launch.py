@@ -51,6 +51,49 @@ def validate_restore(spec,bundle,flow,contract,settings):
     return cp
 
 
+def anchor_admission(spec, bundle, flow, read, trainer):
+    """Authorize only a registered, immutable producer-local scoring input."""
+    mode=spec['finite_stream']['anchor_score_only'];root=Path(mode['material_root']);docs=mode['documents']
+    logical_root=Path(mode.get('material_source_root',root))
+    scorer_boot=mode.get('scoring_boot',flow.g['producer_boot'])
+    check(flow.g.get('supply')=='teacher_forced' and spec['boot_id']==scorer_boot
+          and 'initial_actor' in spec and 'restore_checkpoint' not in spec
+          and root.is_absolute() and root==root.resolve() and root.is_dir()
+          and root.parent==bundle.parent and root not in (bundle,trainer)
+          and logical_root.is_absolute() and '..' not in logical_root.parts
+          and ('material_source_root' not in mode or scorer_boot!=flow.g['producer_boot'])
+          and set(docs)=={'bindings','scorer'}, 'unqualified anchor score input root')
+    bindings=read(docs['bindings']);law=read(docs['scorer'])
+    files=('pg_anchor_scores.py','reference_batch.py','bounded_actor_step.py')
+    check(docs['scorer']['sha256']==flow.g['anchor_scorer'] and identity(bindings)==flow.g['source_digest']
+          and law['schema']=='omni-hf-anchor-scorer-v1'
+          and law['arithmetic']==spec['actor_batch']['arithmetic']
+          and law['rank']==spec['training']['lora_rank'] and law['alpha']==spec['training']['lora_alpha']
+          and law['base']==spec['initial_actor']['base']
+          and law['members']=={name:spec['files'][name] for name in files}
+          and set(law['limits'])=={'rows_per_rank','padded_tokens_per_rank'}
+          and all(type(x) is int and x>0 for x in law['limits'].values()), 'unregistered anchor scoring law')
+    if 'fitted_policy' in mode:
+        from pg_scoring_policy import verify_scoring_policy
+        profile=read(spec['finite_stream']['profile_ref'])
+        verify_scoring_policy(mode,spec['finite_stream']['behavior_policy_ref'],flow,read,
+                              model=profile['model_inputs']['serving_model'])
+        for name, ref in mode['fitted_policy']['weights'].items():
+            path=bundle/'scoring-adapter'/name
+            check(path==path.resolve() and path.is_file() and path.stat().st_size==ref['bytes'],
+                  'missing or redirected checkpoint scoring file')
+    else:
+        check(flow.g['generation']==0,'next generation requires a checkpoint scoring policy')
+    for record in bindings.values():
+        raw=Path(record['material_ref']['path'])
+        check(raw.parent.name=='material' and raw.is_relative_to(logical_root)
+              and '..' not in raw.parts, 'foreign native candidate path')
+        physical=root/raw.relative_to(logical_root)
+        check(physical==physical.resolve() and physical.is_file(),
+              'foreign or missing native candidate path')
+    return root
+
+
 def preflight(spec,bundle,*,now=None):
     f=spec['finite_stream'];owner=spec['continuous_actor']
     check(not set(spec)&{'capture_mounts','closed_score_replay','batch_probe','operator_vjp','profile_batch_check',
@@ -65,6 +108,11 @@ def preflight(spec,bundle,*,now=None):
         check(hashlib.sha256(data).hexdigest()==ref['sha256'] and len(data)==ref['bytes'],'stale stream input')
         return json.loads(data)
     flow,archive,settings,phase,profile,contract=configuration(spec,read,host_bundle=bundle)
+    arithmetic = flow.g.get('lora_arithmetic')
+    if arithmetic is not None:
+        check(spec.get('lora_row_geometry') == arithmetic['geometry']
+              and spec['files'].get('lora_row_precision.py') == arithmetic['source_sha256'],
+              'worker LoRA arithmetic differs from the registered generation')
     tree=Path(f['trainer_tree'])
     check(tree==tree.resolve() and tree.name=='tree' and tree.parent.parent==bundle.parent and tree.parent!=bundle
           and tree.is_dir(),'foreign trainer tree')
@@ -73,6 +121,13 @@ def preflight(spec,bundle,*,now=None):
     # Never mount an arbitrary directory from configuration. Mount *only* the exact
     # files used by open_start, in the qualified predecessor's logical namespace.
     binds=[(tree,'/sealed/tree')]
+    if 'anchor_score_only' in f:
+        root=anchor_admission(spec,bundle,flow,read,tree.parent)
+        from stage_finite_actor import check_capacity
+        check_capacity(root,0)
+        # Preserve the producer's logical pins; no rewritten bindings or digests.
+        logical=f['anchor_score_only'].get('material_source_root',str(root))
+        binds.append((root,logical))
     if 'initial_actor' in spec:
         initial=spec['initial_actor']
         check(initial['schema']=='resident-actor-initialization-v1' and spec['continuation']['prior_step']==0
@@ -82,6 +137,12 @@ def preflight(spec,bundle,*,now=None):
         source_ref=f['initial_source_ref']
         source_doc=read(source_ref)
         original=source_doc['initial_actor']
+        training_parent = f.get('training_image_parent')
+        if training_parent is not None:
+            check(flow.g.get('supply') == 'teacher_forced'
+                  and training_parent == source_doc['image'] == original['image']
+                  and training_parent != spec['image'], 'wrong initial actor image parent')
+            original = dict(original, image=spec['image'])
         check(initial==original and digest(tree.parent/'TRAIN.local.json')==source_ref['sha256'],
               'initial inputs differ from pinned training predecessor')
         roots=f.get('logical_source_roots',[])
@@ -120,7 +181,10 @@ def preflight(spec,bundle,*,now=None):
         branch=doc(initial['branch_ref'])
         check(branch['clock_ref']==initial['clock_ref']
               and branch['step']==0 and not branch['optimizer_inherited'],'initial branch/anchor differ')
-        initial_anchor(initial,branch,flow.g['anchor'],f.get('behavior_policy_ref'),doc)
+        if flow.g['generation']==0:
+            initial_anchor(initial,branch,flow.g['anchor'],f.get('behavior_policy_ref'),doc)
+        else:
+            initial_anchor(initial,branch,branch['policy_ref']['sha256'],None,doc)
         clock=doc(initial['clock_ref'])
         check(clock['successful_optimizer_steps']==0,'wrong initial policy')
         for name,ref in initial['assets'].items():

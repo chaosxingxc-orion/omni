@@ -51,7 +51,8 @@ def training_state(g,node,profile,objective,anchor,prepare,positions,tokenizer,l
               and reply['wire_sha256']==pkt['wire_sha256'] and reply['response_sha256']==resp,
               'unbound native response')
         check(all(wire[k]==v for k,v in SAMPLING.items()) and not set(REMOVE).intersection(wire)
-              and wire.get('tool_choice')=='none' and wire['model']==profile['model_inputs']['serving_model']
+              and not wire.get('tools') and wire.get('tool_choice','none')=='none'
+              and wire['model']==profile['model_inputs']['serving_model']
               and wire['chat_template_kwargs'].get('enable_thinking') is False,'non-anchor sampling law')
         key=PreparedPacketCache.conditioning_key(pkt)
         if prepared is None:
@@ -89,30 +90,55 @@ def training_state(g,node,profile,objective,anchor,prepare,positions,tokenizer,l
             seen_positions[j]=True;model['positions'][str(j)]=pos.tolist()
         observations.append(dict(episode=row['episode'],request=req,event=j,logp=call['behavior_logprobs'],
             boot=meta['boot_id'],run=meta['run_id'],attempt=meta['attempt_id'],response=resp))
+        if 'sampling_activation' in call:
+            observations[-1]['sampling_activation'] = call['sampling_activation']
     return state
 
 
 def pack_states(states,*,pad,context_limit):
-    """Pack original rows, left-padded prompts and right-padded observed actions, as verl expects."""
+    """Pack left-padded prompts and right-padded actions for the existing verl ABI."""
     import numpy as np
     import torch
     from safetensors.torch import load
     check(states and type(pad) is int and pad>=0 and type(context_limit) is int and context_limit>0,'invalid batch config')
     audios={}; rows=[]; seen=set()
-    for s in states:
-        m=s['model_input'];key=m['audio']
+    def audio_for(m):
+        key=m['audio']
         if 'audio_blob' in m:
             check(key not in audios,'duplicate feature payload')
             raw=base64.b64decode(m['audio_blob'],validate=True)
             # Whole-object integrity was checked on archive transfer, not rescanned on every epoch.
             audios[key]=load(raw)
         check(key in audios,'dangling audio input')
-        for row,obs in zip(s['rows'],m['observations'],strict=True):
-            check(all(obs[k]==v for k,v in row.items()) and obs['request'] not in seen,'inconsistent action ownership')
-            seen.add(obs['request']);j=row['event'];tokens=s['events'][j]['tokens']
-            ident=dict(group_id=s['group'],episode_id=row['episode'],node=s['node'],call_id=row['episode']+':c0',
-                       request_identity=dict(request_id=row['request'],boot_id=obs['boot'],run_id=obs['run'],attempt_id=obs['attempt']))
-            rows.append((m['prompt_ids'],tokens,m['positions'][str(j)],obs['logp'],ident,audios[key]))
+        return audios[key]
+    def append(state,row,node,prompt,tokens,positions,owner,features,*,legacy_logp=None):
+        check(row['request'] not in seen,'inconsistent action ownership')
+        seen.add(row['request'])
+        ident=dict(group_id=state['group'],episode_id=row['episode'],node=node,call_id=row['episode']+':c0',
+                   request_identity=dict(request_id=row['request'],boot_id=owner['boot'],run_id=owner['run'],attempt_id=owner['attempt']))
+        rows.append((prompt,tokens,positions,legacy_logp,ident,features))
+    for s in states:
+        m=s['model_input'];pg=s.get('probability_source')=='teacher_forced'
+        if 'factors' in s:
+            check(pg and s['node']=='system','factored inputs require the system PG scope')
+            features=audio_for(m)
+            supplied=m['factors']
+            check(len(supplied)==len(s['factors'])==len(s['rows']), 'incomplete system model inputs')
+            for j,(row,factor,inp) in enumerate(zip(s['rows'],s['factors'],supplied,strict=True)):
+                check(row['factor']==j and 'logp' not in inp, 'foreign system action input or behavior logprob')
+                append(s,row,factor['node'],inp['prompt_ids'],factor['tokens'],inp['positions'],m['owner'],features)
+        elif pg:
+            check('observations' not in m,'direct PG batch cannot contain behavior observations')
+            features=audio_for(m)
+            for j,(row,action) in enumerate(zip(s['rows'],s['events'],strict=True)):
+                check(row['event']==j,'direct PG row order differs from support')
+                append(s,row,s['node'],m['prompt_ids'],action['tokens'],m['positions'][str(j)],m['owner'],features)
+        else:
+            features=audio_for(m)
+            for row,obs in zip(s['rows'],m['observations'],strict=True):
+                check(all(obs[k]==v for k,v in row.items()),'inconsistent action ownership')
+                j=row['event'];tokens=s['events'][j]['tokens']
+                append(s,row,s['node'],m['prompt_ids'],tokens,m['positions'][str(j)],obs,features,legacy_logp=obs['logp'])
     p=max(len(x[0]) for x in rows);a=max(len(x[1]) for x in rows);n=len(rows)
     check(p+a<=context_limit,'package padding exceeds configured context')
     ps=torch.full((n,p),pad,dtype=torch.long);rs=torch.full((n,a),pad,dtype=torch.long)
@@ -121,11 +147,12 @@ def pack_states(states,*,pad,context_limit):
     for i,(prompt,act,rope,lp,_,_) in enumerate(rows):
         start=p-len(prompt);end=p+len(act)
         ps[i,start:]=torch.tensor(prompt);rs[i,:len(act)]=torch.tensor(act);att[i,start:end]=1
-        pos[i,:,start:end]=torch.tensor(rope,dtype=torch.long);old[i,:len(act)]=torch.tensor(lp)
+        pos[i,:,start:end]=torch.tensor(rope,dtype=torch.long)
+        if lp is not None:old[i,:len(act)]=torch.tensor(lp)
     def objects(values):
         v=np.empty(len(values),dtype=object);v[:]=values;return v
     return dict(tensors=dict(prompts=ps,responses=rs,input_ids=torch.cat((ps,rs),1),attention_mask=att,
             position_ids=pos,response_mask=att[:,p:].contiguous(),old_log_probs=old,
-            advantages=torch.zeros_like(old)), # unused verl ABI slot; no reference_probs or surrogate.
+            advantages=torch.zeros_like(old)), # unused ABI slots for direct PG; no behavior observations.
         non_tensors=dict(record_identity=objects([x[-2] for x in rows]),adapter_route=objects(['default']*n),
                          multi_modal_inputs=objects([x[-1] for x in rows])),meta_info={})

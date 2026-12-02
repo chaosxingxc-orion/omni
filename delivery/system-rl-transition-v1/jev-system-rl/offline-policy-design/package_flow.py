@@ -3,6 +3,7 @@ The archive/index is written only by the separately admitted archive client.
 Trusted roots are deployment bindings, never supplied by messages. All indexes
 are immutable, small, and replayable. No pickle or shell in the transport.
 """
+import errno
 import hashlib
 import json
 import os
@@ -20,15 +21,59 @@ def encode(obj):
 def read(path):return json.loads(path.read_bytes())
 
 
+def check_ceph_quotas(dest, required_bytes):
+    """Inspect limits at the destination and every parent on a full CephFS mount."""
+    from multimodal_jev.local_runtime_storage import mount_for
+
+    path = Path(dest).resolve()
+    mountinfo = Path('/proc/self/mountinfo').read_text()
+    mount = mount_for(path, mountinfo)
+    check(mount['filesystem'] in ('ceph', 'fuse.ceph'), 'archive inode availability unknown')
+    mountpoint = Path(mount['mount'])
+    # A subtree mount can hide a quota on an ancestor outside the mount.
+    from multimodal_jev.local_runtime_storage import _unescape
+    matching = [line.split(' - ', 1)[0].split() for line in mountinfo.splitlines()]
+    matching = [row for row in matching if Path(_unescape(row[4])) == mountpoint]
+    check(max(matching, key=lambda row: int(row[0]))[3] == '/', 'CephFS quota ancestry not visible')
+
+    def quota(directory, name):
+        try:
+            value = int(os.getxattr(directory, name))
+        except OSError as exc:
+            if exc.errno == errno.ENODATA:
+                return 0
+            raise
+        check(value >= 0, 'invalid CephFS quota')
+        return value
+
+    for directory in (path, *path.parents):
+        if not directory.is_relative_to(mountpoint):
+            break
+        file_limit = quota(directory, 'ceph.quota.max_files')
+        byte_limit = quota(directory, 'ceph.quota.max_bytes')
+        if file_limit:
+            entries = int(os.getxattr(directory, 'ceph.dir.rentries'))
+            check(entries >= 0 and (file_limit - entries) * 20 >= file_limit,
+                  'CephFS file quota reserve insufficient')
+        if byte_limit:
+            used = int(os.getxattr(directory, 'ceph.dir.rbytes'))
+            check(used >= 0 and byte_limit - used >= required_bytes,
+                  'CephFS byte quota reserve insufficient')
+
+
 def archive_headroom(dest,incoming,*,min_free_bytes=None):
     check(type(incoming) is int and incoming>=0 and
           (min_free_bytes is None or type(min_free_bytes) is int and min_free_bytes>0),
           'invalid archive workload or reserve')
     fs=os.statvfs(dest)
     reserve=max(20<<30,(fs.f_blocks*fs.f_frsize+9)//10) if min_free_bytes is None else min_free_bytes
-    check(fs.f_blocks>0 and fs.f_files>0 and fs.f_favail>=0 and fs.f_favail*20>=fs.f_files and
-          fs.f_bavail*fs.f_frsize>=reserve+incoming,
-          'archive reserve insufficient or inode availability unknown')
+    check(fs.f_blocks > 0 and fs.f_bavail * fs.f_frsize >= reserve + incoming,
+          'archive reserve insufficient')
+    if min_free_bytes is not None and fs.f_favail < 0:
+        check_ceph_quotas(dest, reserve + incoming)
+    else:
+        check(fs.f_files > 0 and fs.f_favail >= 0 and fs.f_favail * 20 >= fs.f_files,
+              'archive inode reserve insufficient or unavailable')
 
 
 def syncdir(path):
@@ -51,17 +96,19 @@ def temporary(parent):
     finally:Path(name).unlink(missing_ok=True)
 
 
-def install(tmp,path):
+def install(tmp,path,*,authorize=None):
     mkdir(path.parent)
+    if authorize is not None:
+        authorize(tmp)
     try:os.link(tmp,path)
     except FileExistsError:return False
     syncdir(path.parent);return True
 
 
-def put(path,doc):
+def put(path,doc,*,authorize=None):
     if not path.exists():
         with temporary(path.parent) as (tmp,f):
-            f.write(encode(doc));f.flush();os.fsync(f.fileno());install(tmp,path)
+            f.write(encode(doc));f.flush();os.fsync(f.fileno());install(tmp,path,authorize=authorize)
     check(read(path)==doc,'immutable slot or receipt conflict')
     return doc
 
@@ -79,17 +126,22 @@ def validated_generation(g):
     check(g['roster_digest']==identity(g['slots']), 'roster digest changed')
     check('queue_retention' not in g or (g['queue_retention']=='after_archived_checkpoint'
           and g.get('purpose')=='fresh_generation'),'unsupported trajectory retention')
+    direct=g.get('supply')=='teacher_forced'
+    check('supply' not in g or (direct and mixed and g.get('purpose')=='fresh_generation'),
+          'unregistered finite supply mode')
     if mixed:
         ns=g['nodes']
-        check(isinstance(ns,list) and ns and len(set(ns))==len(ns) and set(ns)<=set(('P','S1','S2','D'))
+        check(isinstance(ns,list) and ns and len(set(ns))==len(ns)
+              and set(ns)<=(set(('P','S1','S2','D','system')) if direct else set(('P','S1','S2','D')))
               and g['roster_digest']==identity(g['slots']), 'invalid mixed node manifest')
     check(g['slots'] and all(slot and all(type(s)==dict and set(s)==fields
                              and (not mixed or s['node'] in ns) for s in slot)
                              for slot in g['slots']),'missing recording roster')
     groups=[s['group'] for slot in g['slots'] for s in slot]
     check(len(set(groups))==len(groups),'state repeated across slots')
-    recordings=[s for slot in g['slots'] for s in set(r['recording'] for r in slot)]
-    check(len(recordings)==len(set(recordings)),'one recording split across packages')
+    recordings=[s for slot in g['slots'] for s in
+                set((r['node'],r['recording']) if direct else r['recording'] for r in slot)]
+    check(len(recordings)==len(set(recordings)),'one scoped recording split across packages')
     return identity(g)
 
 
@@ -122,18 +174,21 @@ class Flow:
         check(ref['manifest']==identity(manifest) and ref['generation']==self.key and ref['ordinal']==n,
               'retired receipt differs from its slot')
         return True
-    def seal(self,root,n,rows,*,fence):
+    def seal(self,root,n,rows,*,fence,authorize=None):
         check(fence==self.g['fence'],'stale fence')
         path=self.index(root,'sealed',n);h=hashlib.sha256();length=0
         with temporary(root/'payload') as (tmp,f):
             for expected,state in zip(self.slot(n),rows,strict=True):
                 check(all(state[k]==v for k,v in expected.items()) and state['anchor']==self.g['anchor']
                       and state['node']==expected.get('node',self.g['scope']),'foreign state or changed roster')
+                check((state.get('probability_source')=='teacher_forced')==(self.g.get('supply')=='teacher_forced'),
+                      'package probability source differs from the registered generation')
                 raw=encode(state);h.update(raw);f.write(raw);length+=len(raw)
             f.flush();os.fsync(f.fileno());content=h.hexdigest()
-            install(tmp,root/'payload'/content)
-        return put(path,dict(**self.binding(n),content=content,bytes=length,states=len(self.slot(n))))
-    def archive(self,archive,n,manifest,open_source,*,admit_writer):
+            install(tmp,root/'payload'/content,authorize=authorize)
+        return put(path,dict(**self.binding(n),content=content,bytes=length,states=len(self.slot(n))),
+                   authorize=authorize)
+    def archive(self,archive,n,manifest,open_source,*,admit_writer,authorize=None):
         # Site acceptance must run before any archive writes. Source stream can be
         # remote; reader and bound producer manifest come from the same sealed return.
         admit_writer()
@@ -161,13 +216,13 @@ class Flow:
                         h.update(block);f.write(block)
                 # A streamed reader must exit successfully before any CAS member is installed.
                 check(size==manifest['bytes'] and h.hexdigest()==manifest['content'],'incomplete/corrupt replica')
-                f.flush();os.fsync(f.fileno());install(tmp,obj)
+                f.flush();os.fsync(f.fileno());install(tmp,obj,authorize=authorize)
         check(obj.stat().st_size==manifest['bytes'],'archive object changed')
         receipt={'content':manifest['content'],'bytes':manifest['bytes']}
         if not proof.exists():
             with obj.open('rb') as f:check(hashlib.file_digest(f,'sha256').hexdigest()==manifest['content'],'archive readback differs')
-        put(proof,receipt)
-        return put(path,manifest)  # ready index IS the durable, replayable outbox.
+        put(proof,receipt,authorize=authorize)
+        return put(path,manifest,authorize=authorize)  # durable, replayable outbox.
     def _check_manifest(self,m,n):
         check(set(m)==set(self.binding(n))|{'content','states','bytes'} and
               all(m[k]==v for k,v in self.binding(n).items()) and m['states']==len(self.slot(n))

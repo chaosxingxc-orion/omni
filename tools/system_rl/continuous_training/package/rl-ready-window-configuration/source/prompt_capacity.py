@@ -49,6 +49,68 @@ def request_cap(budget,packet):
     return prompt_bound(budget,packet.get('stage'))+output
 
 
+def configure_rollout_output(budget, sampling, output, *, provider_context, window_capacity=None,
+                             dynamic_dag=False):
+    """Bind a generation's request horizon to its actual accounting and context."""
+    if set(output) != {'completion_tokens_by_node', 'context_limit'}:
+        raise ValueError('rollout output requires node limits and a context limit')
+    limits = output['completion_tokens_by_node']
+    if not isinstance(limits, dict) or not limits or not set(limits) <= set(NODES):
+        raise ValueError('invalid rollout output node limits')
+    for node, limit in limits.items():
+        positive(limit, node + ' output limit')
+    context = positive(output['context_limit'], 'rollout context')
+    if context > positive(provider_context, 'provider context'):
+        raise ValueError('rollout context exceeds active provider context')
+    if sampling['scope'] == 'node':
+        node = sampling['node']
+        previous = budget['sampled_request_limit']
+        if node not in limits or previous['node'] != node:
+            raise ValueError('missing output limit for sampled node')
+        active = {node: limits[node]}
+        counts = {node: positive(budget['max_requests'], 'rollout requests')}
+    elif sampling['scope'] == 'system':
+        if not (window_capacity and window_capacity.get('schema') == 'sampled-rollout-capacity-v2'
+                and window_capacity.get('scope') == 'system'
+                and set(window_capacity['nodes']) == set(NODES) == set(limits)
+                and set(budget['sampled_request_limits']) == set(NODES)):
+            raise ValueError('system rollout requires all node limits and a DAG capacity profile')
+        active = dict(limits)
+        calls = {node: positive(row['calls_per_episode_upper'], node + ' calls')
+                 for node, row in window_capacity['nodes'].items()}
+        episodes, tail = divmod(positive(budget['max_requests'], 'rollout requests'), sum(calls.values()))
+        if tail or not episodes or calls['P'] != 1 or calls['D'] != 1:
+            raise ValueError('invalid system request reservation')
+        counts = {node: episodes * count for node, count in calls.items()}
+    else:
+        raise ValueError('unknown rollout scope')
+    if dynamic_dag:
+        if sampling['scope'] != 'system':
+            raise ValueError('dynamic DAG sizing requires system capture')
+        bounds = {node: prompt_bound(budget, node) for node in NODES}
+        # Parent responses determine S2 and D inputs. Reserve their full
+        # available context up front, with the same limits used at contact.
+        available = context - max(active.values())
+        if max(bounds.values()) > available:
+            raise ValueError('DAG prompt envelopes exceed the configured context')
+        bounds.update(S2=available, D=available)
+        budget = dict(budget, prompt_tokens_upper_by_node=bounds, prompt_tokens_upper_per_call=available)
+    # The consumer pads the prompts and responses separately per package.
+    if max(prompt_bound(budget, node) for node in active) + max(active.values()) > context:
+        raise ValueError('rollout prompt and output limits exceed the configured context')
+    reserved = dict(budget, capture_logical_tokens_upper=sum(
+        counts[node] * (prompt_bound(budget, node) + cap) for node, cap in active.items()))
+    if sampling['scope'] == 'node':
+        reserved['sampled_request_limit'] = dict(node=node, max_tokens=active[node])
+    else:
+        reserved['sampled_request_limits'] = active
+    if 'completion_tokens_upper_per_call' in reserved:
+        reserved['completion_tokens_upper_per_call'] = max(reserved['completion_tokens_upper_per_call'], *active.values())
+    if 'completion_tokens_upper_by_node' in reserved:
+        reserved['completion_tokens_upper_by_node'] = dict(reserved['completion_tokens_upper_by_node'], **active)
+    return reserved, active, context
+
+
 def diagnostic_work(spec):
     b=spec['bounds'];groups=positive(b['groups'],'groups');replicas=positive(b['G'],'G')
     counts=dict(P=1,S1=b['S1_folds'],S2=b['S2_types_upper'],D=1)

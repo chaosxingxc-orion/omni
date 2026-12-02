@@ -1,0 +1,25 @@
+{
+  "schema": "finite-experiment-v1",
+  "runtime_image": "${OMNI_RUNTIME_IMAGE_ID}",
+  "native_workflow_ref": "${TRAIN_OPENJIUWEN_PROFILE_REF}",
+  "native_d_output_contract": "schema_before_audio_v1",
+  "capture_placement": {
+    "admission": "native_route_evidence",
+    "producer_boot": "${PRODUCER_BOOT_ID}",
+    "registration_root": "${ROUTE_EVIDENCE_DIRECTORY}",
+    "run": "${RUN_ID}",
+    "stream": "${STREAM_ID}",
+    "source": "${FIRST_CAPTURE_SOURCE}",
+    "poll_seconds": "${CAPTURE_POLL_SECONDS}",
+    "wait_seconds": "${CAPTURE_WAIT_SECONDS}"
+  },
+  "capture_requests": "${TRAIN_ROUTE_CAPTURE_REQUESTS}",
+  "rollout_output": "${ROLLOUT_OUTPUT}",
+  "producer_plan": {
+    "run": "${RUN_ID}",
+    "stream": "${STREAM_ID}",
+    "output_root": "${ROUTE_EVIDENCE_DIRECTORY}",
+    "policy_ref": "${SERVING_POLICY_REF}",
+    "capture_sessions": "${RESERVED_CAPTURE_SESSIONS}"
+  }
+}

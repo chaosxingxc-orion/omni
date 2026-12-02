@@ -3,6 +3,7 @@ import math
 from finite_groups import identity
 from reward_kernel import check
 from policy_bounds import bounds
+from recording_identity import fit_recording_refs, validate_terminal_roster
 
 
 def decide(pub, evidence, read):
@@ -40,9 +41,38 @@ def decide(pub, evidence, read):
           and scores['checkpoint_sha256']==pub['checkpoint_ref']['sha256'],'foreign fitted scores')
     names=contract['phase']['nodes']; fit={s['recording'] for slot in g['slots'] for s in slot}
     check(roster['scope']==names and len(names)==len(set(names))>0,'wrong boundary scope')
-    if any(n not in ('P','S1','S2') for n in names):
-        return dict(status='hold',reason='requires paired system metrics including official corpus counts')
-    if len(names)==1 and 'by_node' not in roster:
+    system_scopes=set(names)&{'D','system'}
+    if g.get('supply')=='teacher_forced':
+        official_fit = fit_recording_refs(g, evidence, read)
+        check(set(roster['by_node'])==set(names), 'missing direct PG boundary population')
+        for node in names:
+            panel = roster['by_node'][node]
+            if node in system_scopes:
+                validate_terminal_roster(panel, read, expected_generation=evidence['generation_ref'], fit_refs=official_fit)
+            else:
+                refs = panel.get('official_recording_refs', {})
+                check(refs.keys()==panel['weights'].keys() and len(set(refs.values()))==len(refs)
+                      and all(isinstance(ref, str) and ref.strip() for ref in refs.values())
+                      and not official_fit.intersection(refs.values()),
+                      'local roster overlaps fitted official TRAIN recordings or has ambiguous identities')
+        fit = set()
+    if system_scopes:
+        pair_ref=evidence.get('paired_system_scores_ref')
+        if pair_ref is None:
+            return dict(status='hold',reason='requires paired system metrics including official corpus counts')
+        pairs=read(pair_ref)
+        check(pairs['schema']=='omni-native-paired-boundary-v1' and pairs['source']=='native_business_decisions'
+              and all(pairs[k]==scores[k] for k in ('candidate_weights_sha256','roster_sha256',
+                  'environment_digest','upstream_vector_digest','anchor','candidate','checkpoint_sha256'))
+              and set(pairs['by_scope'])==system_scopes and set(roster['by_node'])==set(names)
+              and {v['scope'] for v in scores['rows']}==set(names)-system_scopes,
+              'paired business outcomes differ from the registered generation or population')
+        arms=dict(anchor=g['anchor'],candidate=pub['assets'][0]['sha256'])
+        panels={n:judge_system(obj,roster['by_node'][n],pairs['by_scope'][n],fit,arms) for n in system_scopes}
+        panels.update({n:judge_node(obj,n,roster['by_node'][n],[r for r in scores['rows'] if r['scope']==n],fit)
+                       for n in names if n not in system_scopes})
+        result=dict(status='accepted' if all(v['status']=='accepted' for v in panels.values()) else 'hold',by_node=panels)
+    elif len(names)==1 and 'by_node' not in roster:
         result=judge_node(obj,names[0],roster,scores['rows'],fit)
     else:
         check(set(roster['by_node'])==set(names) and {r['scope'] for r in scores['rows']}==set(names),
@@ -51,6 +81,63 @@ def decide(pub, evidence, read):
         result=dict(status='accepted' if all(v['status']=='accepted' for v in checks.values()) else 'hold',
                     by_node=checks)
     return dict(result,generation=contract['generation'],candidate=pub['artifact_version'])
+
+
+def judge_system(obj, roster, rows, fit, arms):
+    """Compare both native outcomes on the fixed, disjoint recording population."""
+    recordings=roster['recordings']
+    check(isinstance(recordings,dict) and recordings and not recordings.keys()&fit
+          and all(isinstance(v,str) and v for v in recordings.values()), 'overlapping or invalid paired population')
+    keys=[r['recording'] for r in rows]
+    check(len(keys)==len(set(keys)) and set(keys)<=recordings.keys(), 'foreign or duplicate system outcome')
+    metrics=('recording_joint_exact','intent_accuracy','valid_answer_rate')
+    counts=('slu_f1_word','slu_f1_char')
+    totals={arm:dict.fromkeys((*metrics,'tp','fp','fn'),0) for arm in ('anchor','candidate')}
+    receipts={arm:set() for arm in totals}
+    for row in rows:
+        check(row['condition']==recordings[row['recording']], 'paired row changed its native input')
+        for arm in totals:
+            outcome=row[arm]
+            if outcome is None:
+                continue
+            receipt=outcome['receipt_identity']
+            check(outcome['condition']==row['condition'] and outcome['policy']==arms[arm]
+                  and isinstance(receipt,str) and receipt and receipt not in receipts[arm]
+                  and outcome['official_scorer']==roster['official_scorer']
+                  and set(outcome['metrics'])==set(metrics) and set(outcome['counts'])==set(counts),
+                  'unverified native paired outcome')
+            receipts[arm].add(receipt)
+            for k in metrics:
+                v=outcome['metrics'][k]
+                check(type(v) is int and v in (0,1), 'invalid per-record business metric')
+                totals[arm][k]+=v
+            check(outcome['metrics']['recording_joint_exact']<=outcome['metrics']['intent_accuracy']
+                  <=outcome['metrics']['valid_answer_rate'], 'inconsistent native terminal metrics')
+            for basis in counts:
+                c=outcome['counts'][basis]
+                # Official word/character distances contribute fractional FP and FN.
+                check(set(c)=={'tp','fp','fn'} and all(type(v) in (int,float) and
+                      0<=v and math.isfinite(v) for v in c.values()),
+                      'invalid official SLU counts')
+                for k,v in c.items():
+                    totals[arm][k]+=v
+    if len(keys)!=len(recordings) or any(row[arm] is None for row in rows for arm in totals):
+        return dict(status='hold',reason='paired system evidence incomplete',recordings=len(recordings))
+    primary=obj['tasks']['system']['primary'];guards=obj['tasks']['system']['guards']
+    check(primary in metrics and set(guards)==(set(metrics)|{'official_corpus_slu_f1'})-{primary},
+          'wrong paired system metric contract')
+    def measures(total):
+        tp,fp,fn=(total[k] for k in ('tp','fp','fn'))
+        denom=2*tp+fp+fn
+        return dict({k:total[k]/len(recordings) for k in metrics},official_corpus_slu_f1=2*tp/denom if denom else 0.)
+    before,after=measures(totals['anchor']),measures(totals['candidate'])
+    gains={k:after[k]-before[k] for k in after}
+    limits=obj['gain']
+    check(limits['strict_for_primary'] is True and all(type(limits[k]) in (int,float) and
+          math.isfinite(limits[k]) and limits[k]>=0 for k in ('min_lower_gain','guard_margin')), 'invalid paired adoption limits')
+    accepted=gains[primary]>limits['min_lower_gain'] and all(gains[k]>=-limits['guard_margin'] for k in guards)
+    return dict(status='accepted' if accepted else 'hold',paired_metrics=dict(anchor=before,candidate=after),
+                paired_gain=gains,recordings=len(recordings))
 
 
 def judge_node(obj,node,roster,rows,fit):

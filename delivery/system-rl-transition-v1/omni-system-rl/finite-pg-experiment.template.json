@@ -1,0 +1,81 @@
+{
+  "schema": "finite-experiment-v1",
+  "training_image": "${OMNI_RUNTIME_IMAGE_ID}",
+  "lora_arithmetic": "${OMNI_LORA_ARITHMETIC}",
+  "runtime_image": "${OMNI_RUNTIME_IMAGE_ID}",
+  "native_workflow_ref": "${TRAIN_OPENJIUWEN_PROFILE_REF}",
+  "native_d_output_contract": "${NATIVE_D_OUTPUT_CONTRACT}",
+  "capture_requests": "${TRAIN_ROUTE_CAPTURE_REQUESTS}",
+  "rollout_output": {
+    "completion_tokens_by_node": "${COMPLETION_TOKENS_BY_NODE}",
+    "context_limit": "${ROLLOUT_CONTEXT_LIMIT}"
+  },
+  "capture_placement": "${PRODUCER_PLACEMENT}",
+  "anchor_handoff": "${ANCHOR_HANDOFF}",
+  "producer_plan": {
+    "schema": "finite-capture-plan-v1",
+    "supply": "teacher_forced",
+    "output_root": "${PRODUCER_REGISTRATION}",
+    "budget_bytes": "${PRODUCER_REGISTRATION_BYTES}",
+    "run": "${RUN_ID}",
+    "stream": "${STREAM_ID}",
+    "nodes": "${ACTIVE_SCOPES}",
+    "capture_sessions": "${ATTESTED_SERVING_SESSIONS}",
+    "policy_ref": "${ACTIVE_POLICY_REF}",
+    "objective_ref": "${OBJECTIVE_REF}",
+    "profile_ref": "${PG_REWARD_PROFILE_REF}",
+    "settings_ref": "${QUEUE_AND_CURRICULUM_REF}",
+    "environment_ref": "${HARNESS_ENVIRONMENT_REF}",
+    "upstream_ref": "${UPSTREAM_POLICY_VECTOR_REF}",
+    "native_verifier_ref": "${NATIVE_CANDIDATE_VERIFIER_REF}",
+    "anchor_scorer_ref": "${ANCHOR_SCORING_LAW_REF}",
+    "completion_tokens_by_node": "${COMPLETION_TOKENS_BY_NODE}",
+    "task_train": {
+      "sources": "${TASK_TRAIN_SOURCE_REFS}",
+      "scan_limit_per_scope": "${TRAIN_SCAN_LIMIT_PER_SCOPE}",
+      "native_materializer_ref": "${NATIVE_TRAIN_MATERIALIZER_REF}"
+    },
+    "actor_geometry": "${ACTOR_GEOMETRY}",
+    "validator": "${VALIDATOR_ID}",
+    "publisher": "${PRODUCER_ID}",
+    "fence": "${PRODUCER_FENCE}",
+    "tail": "${PACKAGE_TAIL}"
+  },
+  "anchor_scorer": {
+    "schema": "finite-producer-kit-v1",
+    "source": "${ANCHOR_REGISTRATION_READ_ROOT}",
+    "destination": "${ANCHOR_KIT_DIRECTORY}",
+    "deployment": "${ANCHOR_WORKER_BINDINGS}",
+    "kit_reserve_bytes": "${KIT_RESERVE_BYTES}",
+    "owner": "${ANCHOR_WORKER_LIFETIME}",
+    "phase": "${PHASE_ID}",
+    "curriculum_phase": "${PHASE}",
+    "anchor_score_only": {"material_root": "${PRODUCER_NATIVE_TRAIN_MATERIAL_ROOT}"},
+    "archive_root": "${ADMITTED_PACKAGE_ARCHIVE}",
+    "tail": "${PACKAGE_TAIL}"
+  },
+  "boundary_candidate_scorer": "${BOUNDARY_CANDIDATE_SCORER}",
+  "boundary_evaluation": "${BOUNDARY_EVALUATION}",
+  "consumer": {
+    "schema": "finite-producer-kit-v1",
+    "source": "${ARCHIVE_REGISTRATION_MIRROR}",
+    "destination": "${CONSUMER_KIT_DIRECTORY}",
+    "deployment": "${TRAIN_WORKER_BINDINGS}",
+    "kit_reserve_bytes": "${KIT_RESERVE_BYTES}",
+    "owner": "${TRAIN_WORKER_LIFETIME}",
+    "phase": "${PHASE_ID}",
+    "curriculum_phase": "${PHASE}",
+    "archive_root": "${ADMITTED_PACKAGE_ARCHIVE}",
+    "tail": "${PACKAGE_TAIL}"
+  },
+  "roles": {
+    "schema": "native-package-roles-v1",
+    "archive_min_free_bytes": "${ARCHIVE_MIN_FREE_BYTES}",
+    "registration_root": "${ARCHIVE_REGISTRATION_MIRROR}",
+    "objective_ref": "${OBJECTIVE_REF}",
+    "profile_ref": "${PG_REWARD_PROFILE_REF}",
+    "settings_ref": "${QUEUE_AND_CURRICULUM_REF}",
+    "producer": "${PRODUCER_ROLE_BINDINGS}",
+    "archive": "${ARCHIVE_ROLE_BINDINGS}"
+  }
+}

@@ -156,6 +156,9 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
     data = transport(fields, schedule, micro)
     pairs = {}; live = None; cursor = 0; backward_complete = True
     trace = []; probes = 0; gradient_signal = None
+    split_groups=set(layout.get('split_groups',()))
+    split_scores={};split_coefficients={};replay_errors=[];split_probe_waves=0
+    split_max_replay_error=None
     # Detached true objective values, already normalized by ORIGINAL global
     # denominators. One owner per row; pair softplus once on preferred side.
     loss_names=['policy','kl','policy_total',*sorted(plan.counts)]
@@ -167,6 +170,44 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
         converted = {k:(v.to(device) if isinstance(v,torch.Tensor) else v) for k,v in inputs.items()}
         converted['multi_modal_inputs'] = [{k:v.to(device) for k,v in mm.items()} for mm in inputs['multi_modal_inputs']]
         return converted
+    def split_probe():
+        """Exchange completed factor scalars, never model activations or tensors of logits."""
+        nonlocal split_probe_waves,split_scores,split_coefficients
+        if not split_groups:
+            return
+        probes=data.select(batch_keys=['input_ids','attention_mask','position_ids','responses','response_mask'],
+                           non_tensor_batch_keys=['multi_modal_inputs'])
+        local={};expected=[];score_kind=None
+        for other in layout['schedules']:
+            expected.append({e['row'] for e in other if e['owned'] and e['group'] in split_groups})
+        with torch.no_grad():
+            for start in range(0,len(schedule),micro):
+                end=start+micro
+                if not any(e['owned'] and e['group'] in split_groups
+                           for other in layout['schedules'] for e in other[start:end]):
+                    continue
+                rows=probes[start:end]
+                inputs=on_device({**dict(rows.batch),**rows.non_tensor_batch})
+                scores=policy_forward(inputs)
+                require(scores.shape==inputs['response_mask'].shape,'invalid split probe score geometry')
+                values=finite.factor_scores(scores,inputs['response_mask'])
+                score_kind=dict(device=values.device,dtype=values.dtype)
+                for e,value in zip(schedule[start:end],values.detach().cpu().tolist(),strict=True):
+                    if e['owned'] and e['group'] in split_groups:
+                        local[e['row']]=value
+                # The resident scorer already uses this boundary for no-grad FSDP
+                # forwards. Release unsharded parameters before the actor replay.
+                handle=getattr(actor.actor_module,'_handle',None)
+                if handle is not None:handle.reshard(True)
+                split_probe_waves+=1
+        supplied=[None]*world
+        dist.all_gather_object(supplied,local)
+        for wanted,values in zip(expected,supplied,strict=True):
+            require(wanted==set(values) and not split_scores.keys()&values.keys(), 'split probe ownership drift')
+            split_scores.update(values)
+        require(score_kind is not None,'no split probe ran')
+        true_loss,split_coefficients=finite.split_vjp(sorted(split_groups),split_scores,**score_kind)
+        if rank==0:owned_scalars['policy_total'].append(true_loss)
     # Probe pair scores without retaining any graph. Parameters never change
     # until the original actor has consumed all event backwards.
     for event in schedule:
@@ -209,7 +250,20 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
         if event['kind']=='finite':
             scores=policy_forward(inputs)
             require(scores.shape==inputs['response_mask'].shape,'invalid full event logprob geometry')
-            value=finite.wave_loss(scores,inputs['response_mask'],events)
+            if not split_groups:
+                value=finite.wave_loss(scores,inputs['response_mask'],events)
+            else:
+                x=finite.factor_scores(scores,inputs['response_mask'])
+                direct=[dict(e,owned=False) if e['group'] in split_groups else e for e in events]
+                value=finite.state_loss(x,direct)
+                items=[(j,e['row']) for j,e in enumerate(events) if e['owned'] and e['group'] in split_groups]
+                if items:
+                    indices,rows=zip(*items)
+                    y=x[list(indices)]
+                    replay_errors.append((y.detach()-y.new_tensor([split_scores[i] for i in rows])).abs().amax())
+                    # Zero forward value; inject only the VJP. The report uses
+                    # true_loss once, independent of wave/rank placement.
+                    value=value+((y-y.detach())*y.new_tensor([split_coefficients[i] for i in rows])).sum()
             owned_scalars['policy_total'].append(value.detach())
         elif event['kind'] == 'policy':
             require(all(e['kind']=='policy' for e in events), 'mixed policy and auxiliary microbatch')
@@ -275,7 +329,7 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
         # Native loop divides by S, FSDP/DDP averages by W. Compensate ONCE.
         return value*(len(schedule)//micro)*world, {'dp8/owned_event':sum(e['owned'] for e in events)}
     def optimizer_step():
-        nonlocal gradient_signal
+        nonlocal gradient_signal,split_max_replay_error
         require(cursor == len(schedule) and live is None and backward_complete, 'incomplete event backwards')
         plan.assert_intact()
         require(all(p.grad is None for p in actor.actor_module.parameters() if not p.requires_grad), 'frozen parameter got gradient')
@@ -285,7 +339,7 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
         # and KL terms. Zero advantages alone say nothing about that gradient.
         # FSDP shards can be empty/zero on one rank; all ranks share the decision.
         device = next(actor.actor_module.parameters()).device
-        flags = torch.zeros(2, dtype=torch.int32, device=device)
+        flags = torch.zeros(3, dtype=torch.int32, device=device)
         for parameter in actor.actor_module.parameters():
             if parameter.requires_grad and parameter.grad is not None:
                 grad = parameter.grad
@@ -294,7 +348,12 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
         if finite is not None:
             ok=torch.stack(owned_scalars['policy_total']).isfinite().all().to(device=device)
             flags[0]=torch.maximum(flags[0], (~ok).to(torch.int32))
+            if replay_errors:
+                errs=torch.stack(replay_errors)
+                split_max_replay_error=errs.amax().detach()
+                flags[2]=(~(errs.isfinite() & (errs<=1e-8)).all()).to(device=device,dtype=torch.int32)
         dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+        require(flags[2].item()==0,'split PG replay score drift exceeds 1e-8; no optimizer step')
         require(flags[0].item() == 0, 'nonfinite objective gradient; no optimizer step')
         gradient_signal = bool(flags[1].item())
         if not gradient_signal:
@@ -311,6 +370,8 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
         # Native update_policy may call train(); p=0 holds through checkpoint backward.
         if finite is not None:
             for _,module in active:module.p=0.
+            if split_groups:actor.actor_module.train()
+            split_probe()
         metrics = actor.update_policy(data)
         require(cursor == len(schedule) and backward_complete, 'incomplete native loop')
         require(gradient_signal is not None, 'native actor never reached optimizer seam')
@@ -319,7 +380,8 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
         import math
         loss_sums=report_components(owned_scalars,loss_names)
         reports=[None]*world
-        dist.all_gather_object(reports,[loss_sums[n] for n in loss_names])
+        dist.all_gather_object(reports,[*[loss_sums[n] for n in loss_names],
+                                      float(split_max_replay_error) if split_max_replay_error is not None else 0.])
         objective={name:math.fsum(row[i] for row in reports) for i,name in enumerate(loss_names)}
         objective['total']=objective['policy_total']+sum(objective[n] for n in plan.counts)
         observation=dict(schema='owned-global-true-objective-v1',components=objective,
@@ -327,14 +389,21 @@ def run_existing_actor(actor, fields, plan, scorer, policy_forward, *, actor_sha
             component_semantics=dict(policy='original rl surrogate; actual objective uses minus rl, included in policy_total',kl='unweighted original KL; beta is in snapshot',task='coefficient times original loss divided by observed term count'),
             snapshot=copy.deepcopy(plan.base.snapshot),snapshot_sha256=fields['meta_info'].get('snapshot_sha256'),
             sidecar_sha256=plan.sidecar_sha256,owned_rows=plan.base.rows,padding_included=False,
-            pair_value='weighted_original_softplus_once_per_owned_preferred',extra_forward=0,
+            pair_value='weighted_original_softplus_once_per_owned_preferred',extra_forward=split_probe_waves,
             reduction='sum_ranks_already_global_normalized',optimizer_step=gradient_signal)
         if finite is not None:
-            observation.update(schema='recording-weighted-finite-event-kl-v1',
-                component_semantics={'policy_total':'absolute known + residual forward KL',
+            pg=getattr(finite,'mode',None)=='finite_policy_gradient'
+            observation.update(schema=('recording-weighted-finite-policy-gradient-v1' if pg else
+                                       'recording-weighted-finite-event-kl-v1'),
+                component_semantics={'policy_total':('negative centered expected utility + anchor reverse KL' if pg
+                                                      else 'absolute known + residual forward KL'),
                                      'policy':'unused legacy term','kl':'unused legacy term'},
                 recording_denominator=finite.denominator,loss_mix=finite.mix,
                 finite_support_sha256=finite.digest)
+            if pg:
+                observation['recordings_by_task']=finite.recordings_by_task
+                observation['split_states']=len(split_groups)
+                if split_groups:observation['split_factor_replay_max_abs_error']=max(row[-1] for row in reports)
         return dict(objective_observation=observation,metrics=metrics, layout=layout, local_owned_rows=indices, events=trace,
                     scalar_probes=probes, pair_loss_values={str(k):float(v['value']) for k,v in pairs.items()},
                     native_update_policy=True, native_optimizer_step=gradient_signal,

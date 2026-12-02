@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from finite_groups import identity
 from native_package_stream import NativeProducer
 from package_flow import Flow,archive_headroom,put,read
+from package_read_access import reader_access
 from reward_kernel import check
 
 
@@ -52,7 +53,7 @@ def drive(count,visit,*,poll,idle,deadline,before_sweep=None):
         if pending:time.sleep(min(poll,max(0,deadline-time.time())))
 
 
-def publish_next(c,old,dest,read_ref=pinned):
+def publish_next(c,old,dest,read_ref=pinned,*,authorize=None):
     """Only the independently admitted archive role writes the transition outbox."""
     from finite_transition import advance
     q=c['next_generation']
@@ -65,7 +66,7 @@ def publish_next(c,old,dest,read_ref=pinned):
               'candidate/POLICY-CANDIDATE.json') and evidence['generation_ref']==c['generation_ref']
               and decide(pub,evidence,read_ref)=={k:v for k,v in decision.items() if k!='evidence_ref'},'unbound hold decision')
         return put(dest/old.key/'NEXT.json',dict(schema='archived-held-generation-v1',parent=old.key,
-                   checkpoint=pub['checkpoint_ref']['sha256'],decision_ref=q['decision_ref']))
+                   checkpoint=pub['checkpoint_ref']['sha256'],decision_ref=q['decision_ref']),authorize=authorize)
     policy=read_ref(q['applied_policy_ref']);pub=read_ref(policy['publication_ref'])
     ck=read_ref(pub['checkpoint_ref'])
     ep=read_ref(q['endpoints_ref']); act=read_ref(pub['continuous_activation_ref'])
@@ -101,11 +102,13 @@ def publish_next(c,old,dest,read_ref=pinned):
              checkpoint=pub['checkpoint_ref']['sha256'],generation=new,tail=q['tail'],
              applied_policy_ref=q['applied_policy_ref'],decision_ref=q['decision_ref'],endpoints_ref=q['endpoints_ref'])
     advance(old,ck['clock'],ck['contract'],pub['checkpoint_ref'],msg,read_ref(c['settings_ref']))
-    return put(dest/old.key/'NEXT.json',msg)
+    return put(dest/old.key/'NEXT.json',msg,authorize=authorize)
 
 
-def main(config,role,*,site=None):
+def main(config,role,*,site=None,reconcile_reader_uid=None):
+    started = time.monotonic()
     provenance=None
+    experiment={}
     if site is None:
         c=read(config)
     else:
@@ -135,6 +138,8 @@ def main(config,role,*,site=None):
               and (provenance is None or registration['provenance']==provenance)
               and g['source_digest']==identity(pinned(c['bindings_ref'])),'role registration differs from original capture')
     check(c['schema']=='native-package-roles-v1','wrong role config')
+    check(reconcile_reader_uid is None or (role=='archive' and c['archive'].get('reader_uid') in
+          (None,reconcile_reader_uid)), 'reader reconciliation must use the original archive role')
     g=pinned(c['generation_ref']);flow=Flow(g);cfg=c['archive' if role=='transition' else role];hot=Path(cfg['hot'])
     check(g.get('purpose')=='fresh_generation' and g.get('capture_sources') and
           'source_inventory_sha256' not in g,'historical replay cannot publish a fresh READY')
@@ -142,26 +147,51 @@ def main(config,role,*,site=None):
     check(boot==cfg['boot_id'] and flow.g['fence']==cfg['fence'] and cfg['role_id']==g['publisher'],
           'wrong owner boot, publisher or fence')
     require_local(hot,cfg['budget_bytes'])
+    authorize=reader_access(cfg.get('reader_uid'))
     before_sweep=None
     with guard(Path(cfg['guard'])):
         if role=='producer':
-            from package_inputs import configured_processor
             profile=pinned(c['profile_ref']);obj=pinned(c['objective_ref']);bindings=pinned(c['bindings_ref'])
-            r={k:Path(v) for k,v in cfg['capture_roots'].items()}
-            check(all(p==p.resolve() and p.is_dir() for p in r.values()),'unbound native capture root')
-            check(set(r)=={x['source'] for x in bindings.values()},'unused capture root')
-            for name, path in r.items():
-                source=g['capture_sources'][name]
-                check(source['boot_id']==boot==read(path/'RUN-BOOT.json')['boot_id'] and
-                      source['run_id']==read(path/'SELECTED.json')['version'],
-                      'package owner and native capture must share the registered boot and run')
+            if g.get('supply')=='teacher_forced':
+                from pg_producer import TeacherForcedProducer
+                check(g['producer_boot']==boot,'teacher-forced package owner boot changed')
+                scoring_boot = None
+                if experiment.get('anchor_handoff'):
+                    scoring_boot = experiment['anchor_scorer']['deployment']['boot_id']
+                owner=TeacherForcedProducer(flow,bindings,profile,obj,cfg['teacher_forced_score_root'],pinned,
+                                            authorize=authorize,scoring_boot=scoring_boot)
+            else:
+                from package_inputs import configured_processor
+                r={k:Path(v) for k,v in cfg['capture_roots'].items()}
+                check(all(p==p.resolve() and p.is_dir() for p in r.values()),'unbound native capture root')
+                check(set(r)=={x['source'] for x in bindings.values()},'unused capture root')
+                for name, path in r.items():
+                    source=g['capture_sources'][name]
+                    check(source['boot_id']==boot==read(path/'RUN-BOOT.json')['boot_id'] and
+                          source['run_id']==read(path/'SELECTED.json')['version'],
+                          'package owner and native capture must share the registered boot and run')
+                owner=NativeProducer(flow,bindings,r,profile,obj,configured_processor(cfg['model_processor']),authorize=authorize)
             # Bind the dataset-side fence to this physical source, not to an event from a queue.
             meta=dict(generation=flow.key,source_boot=boot,fence=g['fence'],publisher=g['publisher'])
-            put(hot/flow.key/'PRODUCER.json',meta)
-            owner=NativeProducer(flow,bindings,r,profile,obj,configured_processor(cfg['model_processor']))
+            put(hot/flow.key/'PRODUCER.json',meta,authorize=authorize)
+            ready_at = time.monotonic()
+            sealed_recordings = set()
+            sealing_seconds = 0.
             def visit(n):
+                nonlocal sealing_seconds
                 require_local(hot,cfg['budget_bytes'])
-                return owner.seal_if_ready(hot,n)
+                existing = flow.index(hot,'sealed',n).exists()
+                before = time.monotonic()
+                manifest = owner.seal_if_ready(hot,n)
+                if manifest is not None and not existing:
+                    elapsed = time.monotonic() - before
+                    recordings = {member['recording'] for member in flow.slot(n)}
+                    sealed_recordings.update(recordings)
+                    sealing_seconds += elapsed
+                    print(json.dumps(dict(role=role,generation=flow.key,package=n,
+                        recordings=len(recordings),recordings_sealed_this_run=len(sealed_recordings),
+                        elapsed_seconds=time.monotonic()-started,sealing_seconds=elapsed)),flush=True)
+                return manifest
         elif role in ('archive','transition'):
             from checkpoint_archive import primitives
             dest=Path(cfg['archive_root'])
@@ -205,8 +235,30 @@ def main(config,role,*,site=None):
                 def open_source(n,m):return (source/'payload'/m['content']).open('rb')
             if not dest.is_dir():writer['mkdir'](dest)
             room(dest,0)
+            if reconcile_reader_uid is not None:
+                # Repair access only for this registered generation. Preserve
+                # all bytes, the original registration and its provenance.
+                repaired=reader_access(reconcile_reader_uid,reconcile=True)
+                for n in range(len(g['slots'])):
+                    ready=flow.index(dest,'ready',n)
+                    if not ready.is_file():
+                        continue
+                    m=read(ready)
+                    flow.archive(dest,n,m,lambda:None,admit_writer=lambda:None)
+                    if not flow.retired(dest,n,m):
+                        repaired(flow.archive_payload(dest,n,m))
+                    repaired(flow.archive_proof(dest,n,m))
+                    repaired(ready)
+                put(hot/flow.key/'ARCHIVE-READER.json',dict(generation=flow.key,
+                    reader_uid=reconcile_reader_uid, archive_boot=boot))
+            bound=hot/flow.key/'ARCHIVE-READER.json'
+            if bound.exists():
+                rec=read(bound)
+                check(rec==dict(generation=flow.key,reader_uid=rec['reader_uid'],archive_boot=boot)
+                      and cfg.get('reader_uid') in (None,rec['reader_uid']), 'wrong archive reader binding')
+                authorize=reader_access(rec['reader_uid'])
             if role=='transition':
-                publish_next(c,flow,dest)
+                publish_next(c,flow,dest,authorize=authorize)
                 return
             def visit(n):
                 m=manifest_at(n)
@@ -214,12 +266,29 @@ def main(config,role,*,site=None):
                 flow._check_manifest(m,n)
                 if not flow.index(dest,'ready',n).exists():
                     room(dest,m['bytes'])
-                return flow.archive(dest,n,m,lambda:open_source(n,m),admit_writer=lambda:None)
+                return flow.archive(dest,n,m,lambda:open_source(n,m),admit_writer=lambda:None,authorize=authorize)
         else:raise ValueError('unknown owner role')
         drive(len(g['slots']),visit,poll=cfg['poll_seconds'],idle=cfg['idle_seconds'],deadline=cfg['deadline_epoch'],before_sweep=before_sweep)
-        print(json.dumps(dict(generation=flow.key,role=role,completed_packages=len(g['slots']))))
+        summary = dict(generation=flow.key,role=role,completed_packages=len(g['slots']))
+        if role=='producer':
+            elapsed = time.monotonic()-started
+            summary.update(recordings_sealed_this_run=len(sealed_recordings),
+                           registration_and_processor_seconds=ready_at-started,
+                           sealing_seconds=sealing_seconds,elapsed_seconds=elapsed,
+                           recordings_per_second=len(sealed_recordings)/elapsed)
+        print(json.dumps(summary),flush=True)
 
 if __name__=='__main__':
+    import sys
+
     p=argparse.ArgumentParser();p.add_argument('--config',type=Path,required=True);p.add_argument('--site',type=Path)
+    p.add_argument('--reconcile-reader-uid',type=int)
     p.add_argument('role',choices=['producer','archive','transition'])
-    a=p.parse_args();main(a.config,a.role,site=a.site)
+    a=p.parse_args()
+    if a.role in ('archive', 'transition'):
+        # This role runs from the independent client's sealed release.
+        # Resolve its sibling implementation before any runtime imports.
+        implementation = Path(__file__).resolve().parent.parent / 'implementation'
+        if (implementation / 'checkpoint_archive.py').is_file():
+            sys.path.insert(0, str(implementation))
+    main(a.config,a.role,site=a.site,reconcile_reader_uid=a.reconcile_reader_uid)

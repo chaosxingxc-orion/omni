@@ -3,7 +3,7 @@
 Only explicit modified modules are checked. Accepted build16/224 CPU evidence
 is reused, without rehashing the entire historical asset population.
 """
-import argparse,hashlib,importlib.util,json,os,shutil
+import argparse,ast,hashlib,importlib.util,json,os,shutil
 from pathlib import Path
 from source.release_completion import require_closed_release
 D=Path(__file__).resolve().parent
@@ -49,6 +49,28 @@ def source_members(root, names):
   if p.resolve()!=p or not p.is_file():raise ValueError('missing or linked release source: '+str(p))
  return paths
 
+def check_rollout_capacity_interface(implementation, replacements):
+ """Reject a controller whose assembled capacity module lacks its keywords."""
+ modules = ('formal_rollout.py', 'prompt_capacity.py')
+ if not set(modules).intersection(replacements):
+  return
+ def parse(name):
+  return ast.parse(replacements[name] if name in replacements else (implementation/name).read_bytes())
+ rollout = parse(modules[0])
+ calls = [node for node in ast.walk(rollout) if isinstance(node, ast.Call)
+          and isinstance(node.func, ast.Name) and node.func.id == 'configure_rollout_output']
+ if not calls:
+  return
+ definitions = [node for node in parse(modules[1]).body if isinstance(node, ast.FunctionDef)
+                and node.name == 'configure_rollout_output']
+ if len(definitions) != 1:
+  raise ValueError('assembled rollout requires one prompt_capacity.configure_rollout_output')
+ args = definitions[0].args
+ accepted = {arg.arg for arg in (*args.args, *args.kwonlyargs)}
+ unsupported = {kw.arg for call in calls for kw in call.keywords if kw.arg is not None} - accepted
+ if unsupported and args.kwarg is None:
+  raise ValueError('assembled rollout capacity interface mismatch: ' + ', '.join(sorted(unsupported)))
+
 def build(profile):
  c=json.loads(Path(profile).read_bytes())['values'];base=Path(c['BASE_BUILD']);out=Path(c['BUILD'])
  members=source_members(D/'source',c.get('SOURCE_MEMBERS'))
@@ -60,6 +82,8 @@ def build(profile):
   if out.is_relative_to(mount):fs.append((len(mount.parts),post.split()[0]))
  assert max(fs)[1] in ('ext4','xfs','btrfs')
  require_closed_release(base)
+ check_rollout_capacity_interface(base/'tree/parents/jev-system-rl/implementation',
+                                  {src.name:src.read_bytes() for src in members})
  out.mkdir();save(out/'BUILD-INTENT.json',dict(profile_ref=pin(profile),base=str(base)))
  manifests=copy_base(base,out)
  logical=Path(c['WORKSPACE'])/'delivery/system-rl-transition-v1'
@@ -157,6 +181,9 @@ def build_delta(manifest, output):
   assert hashlib.sha256(data).hexdigest()==row['result_sha256'],'delta result differs: '+str(rel)
   if rel.suffix=='.py':compile(data,str(rel),'exec')
   edits.append((row,data))
+ implementation = Path('parents/jev-system-rl/implementation')
+ check_rollout_capacity_interface(base/'tree'/implementation, {
+  Path(row['target']).name: data for row,data in edits if Path(row['target']).parent == implementation})
  client_edits=[]
  for row in c.get('client_changes',[]):
   rel=Path(row['target'])

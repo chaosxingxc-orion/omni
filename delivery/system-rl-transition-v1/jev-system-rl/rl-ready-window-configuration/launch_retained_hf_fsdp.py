@@ -153,12 +153,94 @@ def reconcile_created(cfg, bundle, hot, guard, config_sha, args):
     return cid
 
 
-def main(config,check_capture=False,timeout_recovery=None,resume_created=False):
+def reconcile_initial_read(cfg, bundle, hot, guard, config_sha):
+    """Reopen the original OCI container only after a proven pre-update read failure."""
+    from finite_groups import identity
+    from finite_owner import inspect_container
+    from package_flow import Flow, put, read, syncdir
+    def require(ok):
+        if not ok:
+            raise ValueError('cannot prove zero-update finite read failure or repaired access')
+    def doc(path):
+        require(path==path.resolve() and path.is_file())
+        return read(path)
+    require('initial_actor' in cfg and cfg['continuation']['prior_step']==0 and hot==bundle/'hot'
+            and hot==hot.resolve() and not (hot/'initial-read-failure').exists())
+    f=cfg['finite_stream']
+    require(f['transport']=='shared_archive')
+    ref=f['generation_ref']
+    g=doc(bundle/Path(ref['path']).name)
+    flow=Flow(g)
+    registry=bundle.parent/'.finite-owners'/identity([g[k] for k in ('run','stream','generation')])
+    entry=dict(owner=str(bundle),config=config_sha,generation=ref['sha256'])
+    require(doc(registry/'FIRST.json')==doc(registry/(config_sha+'.json'))==entry)
+    intent,container,failure=[doc(hot/name) for name in ('INTENT.json','CONTAINER.json','EXIT.json')]
+    ex=hot/'resident'
+    require(ex==ex.resolve() and {p.name for p in ex.iterdir()}=={'OWNER.json','READY.json'})
+    who,ready=doc(ex/'OWNER.json'),doc(ex/'READY.json')
+    require(who['run_id']==cfg['continuous_actor']['run_id']==g['run'] and who['generation']==ready['generation']==flow.key
+            and ready['clock']==dict(generation=flow.key,through=-1,successful_optimizer_steps=0,package_chain=identity([]))
+            and intent['config_sha256']==config_sha and intent['guard_inode']==os.fstat(guard.fileno()).st_ino
+            and intent['boot_id']==who['boot']==cfg['boot_id'] and intent['devices']==cfg['devices'])
+    cid=container['container_id']
+    obj=inspect_container(cid)
+    state=obj['State']
+    require(failure['container_id']==obj['Id']==cid and obj['Name']=='/'+cfg['name']
+            and obj['Image']==intent['image']==cfg['image'] and state['Status']=='exited'
+            and not state['Running'] and state['Pid']==0 and not state['OOMKilled']
+            and failure['exit_code']==state['ExitCode']!=0 and failure['complete_ranks']==0
+            and obj['Config']['User']==f'{os.getuid()}:{os.getgid()}'
+            and obj['HostConfig']['Memory']==intent['memory_limit_bytes']==training_memory_bytes(cfg))
+    archive=Path(f['archive_root'])
+    path=flow.index(archive,'ready',0)
+    logs=subprocess.run(['docker','logs','--tail','100',cid],check=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT).stdout
+    require(b'PermissionError: [Errno 13] Permission denied' in logs and str(path).encode() in logs)
+    manifest=doc(path)
+    flow._check_manifest(manifest,0)
+    require(not flow.retired(archive,0,manifest) and doc(flow.archive_proof(archive,0,manifest))==
+            dict(content=manifest['content'],bytes=manifest['bytes']))
+    # Execute with the worker's UID; prove the payload can be opened without a
+    # second hash pass over already archived content.
+    with flow.archive_payload(archive,0,manifest).open('rb') as payload:
+        require(os.fstat(payload.fileno()).st_size==manifest['bytes'])
+    ranks=[p for p in hot.glob('rank-*')]
+    require(all(p==p.resolve() and p.is_dir() and not (p/'RESULT.json').exists() for p in ranks))
+    evidence=hot/'initial-read-failure'
+    evidence.mkdir(mode=0o700)
+    put(evidence/'RECOVERY.json',dict(config=config_sha,container_id=cid,clock=ready['clock'],
+                                     manifest=identity(manifest),reader_uid=os.getuid()))
+    for p in [ex,*ranks,hot/'CONTAINER.json',hot/'EXIT.json']:
+        p.rename(evidence/p.name)
+    syncdir(evidence)
+    syncdir(hot)
+    return cid
+
+
+def verify_parity_actor_source(cfg, bundle, impl):
+    probe = cfg.get('sealed_image_parity')
+    if probe is None:
+        return
+    # Match the import order of the actual actor entrypoint before reserving NPU.
+    expected = probe['actor_sources']
+    if set(expected) != {'worker_dp8.py', 'actor_arithmetic.py', 'retained_attention_candidate.py',
+                         'retained_expert_candidate.py', 'retained_router_candidate.py',
+                         'retained_kv_candidate.py', 'lora_row_precision.py'}:
+        raise ValueError('incomplete parity actor arithmetic contract')
+    for name, digest in expected.items():
+        path = impl / name if name == 'worker_dp8.py' or not (bundle / name).exists() else bundle / name
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError('parity actor source differs from the closed arithmetic: ' + name)
+
+
+def main(config,check_capture=False,timeout_recovery=None,resume_created=False,resume_initial_read=False):
     entered = time.monotonic()
     config_bytes = config.read_bytes()
     cfg = json.loads(config_bytes)
-    if resume_created and ('finite_stream' not in cfg or check_capture or timeout_recovery):
-        raise ValueError('OCI reconciliation is only for an initial finite consumer')
+    if 'archive_reader_uid' in cfg and cfg['archive_reader_uid'] != os.getuid():
+        raise ValueError('archive reader UID differs from the training container UID')
+    resuming=resume_created or resume_initial_read
+    if resuming and ('finite_stream' not in cfg or check_capture or timeout_recovery):
+        raise ValueError('reconciliation is only for an initial finite consumer')
     config_sha = hashlib.sha256(config_bytes).hexdigest()
     is_training = ('finite_stream' in cfg or 'training_memory_gib' in cfg or
                    ('accepted_fields' in cfg and
@@ -194,6 +276,7 @@ def main(config,check_capture=False,timeout_recovery=None,resume_created=False):
             raise ValueError('foreign finite output')
     hot = Path(cfg['hot'])
     impl = stage/'parents/jev-system-rl/implementation'
+    verify_parity_actor_source(cfg, bundle, impl)
     sys.path.insert(0, str(impl))
     from storage import environment, storage
     devices = cfg['devices']
@@ -216,7 +299,8 @@ def main(config,check_capture=False,timeout_recovery=None,resume_created=False):
             raise ValueError('changed diagnostic source: '+name)
     if 'SOURCE-PINS.json' in cfg['source_pins'] and hashlib.sha256((impl/'SOURCE-PINS.json').read_bytes()).hexdigest()!=cfg['source_pins']['SOURCE-PINS.json']:
         raise ValueError('changed checkpoint source manifest')
-    if 'generation' in cfg or 'finite_stream' in cfg:
+    if 'generation' in cfg or 'finite_stream' in cfg or (
+            'sealed_image_parity' in cfg and 'restore_checkpoint' in cfg):
         sys.path.insert(0,str(stage/'jev/src'))
         from dependencies import source_pins
         source_pins()
@@ -234,7 +318,7 @@ def main(config,check_capture=False,timeout_recovery=None,resume_created=False):
         if 'finite_stream' in cfg:
             from finite_owner import claim
             storage.check_paths({'finite_owner':bundle},min_free_bytes=20*1024**3+cfg['storage_budget_bytes'],min_free_fraction=.1)
-            if not resume_created:
+            if not resuming:
                 placeholder=bundle/'tree'
                 if placeholder!=placeholder.resolve() or not placeholder.is_dir() or any(placeholder.iterdir()):
                     raise ValueError('finite bundle lacks its empty readonly child mountpoint')
@@ -242,7 +326,7 @@ def main(config,check_capture=False,timeout_recovery=None,resume_created=False):
         name = cfg['name']
         timeout_seconds = cfg['timeout_seconds']
         if timeout_recovery is None:
-            if not resume_created:
+            if not resuming:
                 hot.mkdir(mode=0o700)
             if not check_capture and cfg.get('closed_score_replay'):
                 reuse_closed_scores(cfg,bundle,hot,guard)
@@ -409,6 +493,8 @@ print(json.dumps(dict(result=result, import_seconds=loaded-start, audit_seconds=
         created = None
         if resume_created:
             created = reconcile_created(cfg,bundle,hot,guard,config_sha,args)
+        elif resume_initial_read:
+            created = reconcile_initial_read(cfg,bundle,hot,guard,config_sha)
         else:
             save(hot/'INTENT.json',dict(image=image,devices=devices,boot_id=boot,guard_inode=os.fstat(guard.fileno()).st_ino,
                                         storage=paths,config_sha256=config_sha,memory_limit_bytes=limit))
@@ -438,7 +524,21 @@ print(json.dumps(dict(result=result, import_seconds=loaded-start, audit_seconds=
             failure = repr(exc)
             subprocess.run(['docker','stop','-t','30',cid],check=True)
             code = int(subprocess.check_output(['docker','wait',cid],text=True))
-        if 'continuous_actor' in cfg:
+        if 'anchor_score_only' in cfg.get('finite_stream',{}):
+            ended=hot/'anchor-receipts/END.json'
+            if code==0 and not failure:
+                report=json.loads(ended.read_bytes()) if ended.is_file() else {}
+                gen=json.loads((bundle/Path(cfg['finite_stream']['generation_ref']['path']).name).read_bytes())
+                from finite_groups import identity
+                expected=dict(schema='omni-anchor-scoring-end-v1',generation=identity(gen),anchor=gen['anchor'],
+                              packages=len(gen['slots']),optimizer_updates=0,generated_tokens=0)
+                fitted=cfg['finite_stream']['anchor_score_only'].get('fitted_policy')
+                if fitted is not None:
+                    expected['scored_policy']=fitted['policy']['sha256']
+                if report!=expected:
+                    failure='anchor scorer exited before the registered end receipt'
+            finished=world if not failure and code==0 else 0
+        elif 'continuous_actor' in cfg:
             ended=hot/'resident/END.json'
             if code==0 and not failure and not ended.is_file():failure='resident exited before terminal command'
             finished=world if ended.is_file() and not failure and code==0 else 0
@@ -490,13 +590,17 @@ def reuse_closed_scores(cfg,bundle,hot,guard):
                                         predecessor=cfg['restore_checkpoint']['sha256']))
 
 if __name__ == '__main__':
+    if sys.version_info < (3, 11):
+        raise SystemExit('Use the deployment Python 3.11 or later to launch the actor')
     p = argparse.ArgumentParser()
     default=os.environ.get('OMNI_ACTOR_CONFIG')
     p.add_argument('--config',type=Path,default=default,required=not default,help='defaults to OMNI_ACTOR_CONFIG')
     p.add_argument('--check-capture',action='store_true')
     p.add_argument('--recover-scoring-timeout',type=Path)
-    p.add_argument('--resume-created',action='store_true',help='reconcile a never-started finite OCI container under its original guard')
+    recovery=p.add_mutually_exclusive_group()
+    recovery.add_argument('--resume-created',action='store_true',help='reconcile a never-started finite OCI container under its original guard')
+    recovery.add_argument('--resume-initial-read',action='store_true',help='reopen the same finite consumer after a verified zero-update queue permission failure')
     a=p.parse_args()
     if a.check_capture and a.recover_scoring_timeout:
         p.error('timeout recovery acquires the original training guard')
-    main(a.config.resolve(),a.check_capture,a.recover_scoring_timeout,a.resume_created)
+    main(a.config.resolve(),a.check_capture,a.recover_scoring_timeout,a.resume_created,a.resume_initial_read)

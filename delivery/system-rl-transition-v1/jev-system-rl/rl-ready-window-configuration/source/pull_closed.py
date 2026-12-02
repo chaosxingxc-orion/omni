@@ -3,7 +3,7 @@
 Full FSDP shards remain authoritative on181 AND are streamed for custody. No
 whole shard/tar is materialized in RAM. Never read active or Ceph run state.
 """
-import hashlib,io,json,subprocess,sys,tarfile
+import hashlib,io,json,re,subprocess,sys,tarfile
 from pathlib import Path
 
 
@@ -243,7 +243,100 @@ def emit(root,output,max_bytes,*,full_checkpoint=False,inventory=None,expected_b
             with Path(sources[digest]).open('rb') as stream:archive.addfile(info,stream)
 
 
+def finite_archive_boundary(initial, boot, generation_ref, generation_key, series, run, sequence):
+    """Resolve an exact closed boundary along the launcher's immutable owner edges."""
+    def require(ok,message):
+        if not ok:raise ValueError(message)
+
+    def local_bytes(path):
+        require(path==path.resolve() and path.is_file(),'missing or redirected finite owner receipt')
+        return path.read_bytes()
+
+    def read_local(path):
+        return json.loads(local_bytes(path))
+
+    require(boot==Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            'checkpoint source boot changed')
+    require(initial==initial.resolve() and re.fullmatch(r'[a-z0-9][a-z0-9.-]+',initial.name)
+            and all(re.fullmatch(r'[a-f0-9]{64}',v) for v in (generation_ref,generation_key,series))
+            and sequence>=0,'wrong checkpoint boundary binding')
+    registry=initial.parent/'.finite-owners'/series
+    require(registry==registry.resolve(),'redirected finite owner registry')
+    owner=initial;seen=set();entry=None
+    while True:
+        resident=owner/'hot/resident'
+        boundary=resident/'results'/f'{sequence:06d}'/'CLOSED.json'
+        exit_path=owner/'hot/EXIT.json'
+        ended=read_local(exit_path) if exit_path.is_file() else None
+        if boundary.is_file():
+            closed=read_local(boundary)
+            require(closed['schema']=='formal-resident-command-v1' and closed['immutable'] is True
+                    and closed['run_id']==run and closed['source_boot']==boot
+                    and closed['generation']==closed['clock']['generation']==generation_key
+                    and closed['sequence']==sequence,'finite checkpoint closure differs from requested boundary')
+            return dict(target=str(owner),closed=True,exited=False)
+        if ended is None:
+            return dict(target=str(owner),closed=False,exited=False)
+        terminal=resident/'END.json'
+        report=read_local(terminal) if terminal.is_file() else {}
+        yielded=(ended['exit_code']==0 and ended['failure'] is None and ended['complete_ranks']==8
+                 and report.get('schema')=='finite-boundary-yield-v1'
+                 and report.get('status')=='waiting_for_policy_boundary'
+                 and report.get('active_policy_unchanged') is True
+                 and type(report.get('sequence')) is int and report['sequence']<sequence)
+        if not yielded and ((ended['exit_code']==0 and not ended['failure'])
+                             or ended['complete_ranks']!=0 or terminal.exists()):
+            return dict(target=str(owner),closed=False,exited=True)
+        if entry is None and not (registry/'FIRST.json').is_file():
+            return dict(target=str(owner),closed=False,exited=True)
+        config=local_bytes(owner/'TRAIN.local.json')
+        cfg=json.loads(config);digest=hashlib.sha256(config).hexdigest()
+        current=dict(owner=str(owner),config=digest,generation=generation_ref)
+        require(digest not in seen and read_local(registry/(digest+'.json'))==current
+                and (read_local(registry/'FIRST.json') if entry is None else entry)==current,
+                'finite checkpoint owner claim differs')
+        seen.add(digest)
+        intent=read_local(owner/'hot/INTENT.json')
+        require(intent['config_sha256']==digest and intent['boot_id']==cfg['boot_id']==boot
+                and cfg['continuous_actor']['run_id']==run
+                and cfg['finite_stream']['generation_ref']['sha256']==generation_ref
+                and cfg['hot']==str(owner/'hot'),
+                'checkpoint predecessor differs from its admitted run')
+        edge=registry/('after-'+digest+'.json')
+        if not edge.is_file():
+            # A failed owner can still be followed within the watcher deadline.
+            return dict(target=str(owner),closed=False,exited=False)
+        entry=read_local(edge)
+        child=Path(entry['owner']);child_digest=entry['config']
+        require(child.parent==initial.parent and child==child.resolve()
+                and re.fullmatch(r'[a-z0-9][a-z0-9.-]+',child.name)
+                and re.fullmatch(r'[a-f0-9]{64}',child_digest) and child_digest not in seen
+                and entry['generation']==generation_ref,'foreign or repeated finite checkpoint successor')
+        claim=registry/(child_digest+'.json')
+        if not claim.is_file():
+            # The launcher commits the edge before its claim and starts afterwards.
+            return dict(target=str(owner),closed=False,exited=False)
+        child_config=local_bytes(child/'TRAIN.local.json');after=json.loads(child_config)
+        restore=after.get('restore_command')
+        follows=after.get('retry_initial_owner')==str(owner)
+        if not follows and restore is not None:
+            follows=(restore['owner']==str(owner) and type(restore['sequence']) is int
+                     and 0<=restore['sequence']<sequence)
+        if yielded:
+            follows=follows and restore is not None and restore['sequence']==report['sequence']
+        require(read_local(claim)==entry and hashlib.sha256(child_config).hexdigest()==child_digest and follows
+                and after['finite_stream']['generation_ref']==cfg['finite_stream']['generation_ref']
+                and after['continuous_actor']['run_id']==run and after['boot_id']==boot
+                and after['hot']==str(child/'hot') and after['existing_guard']==cfg['existing_guard'],
+                'checkpoint successor does not inherit the admitted run')
+        owner=child
+
+
 def main():
+    if sys.argv[1]=='--finite-archive-boundary':
+        initial,boot,reference,key,series,run,sequence=sys.argv[2:]
+        print(json.dumps(finite_archive_boundary(Path(initial),boot,reference,key,series,run,int(sequence))))
+        return
     root=Path(sys.argv[1]);maximum=int(sys.argv[2]);assert maximum>0
     if '--formal-resident' in sys.argv[3:]:
         boot=next(x.split('=',1)[1] for x in sys.argv[3:] if x.startswith('--expected-boot='))

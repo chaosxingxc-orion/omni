@@ -1,5 +1,8 @@
 """Bounded read-only SSH pull for the independent archive owner."""
+import hashlib
 import json
+import math
+import os
 import re
 import shlex
 import subprocess
@@ -8,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Timer
 
-from package_flow import encode,put
+from package_flow import encode,install,put,syncdir,temporary
 from reward_kernel import check
 
 
@@ -103,7 +106,8 @@ else:
     registration=doc['REGISTERED.json'];g=doc['GENERATION.json'];bindings=doc['SOURCE-BINDINGS.json']
     check(registration['plan']==identity(plan) and registration['generation']==identity(g) and
           registration['provenance']==provenance and g['source_digest']==identity(bindings) and
-          g['purpose']=='fresh_generation' and set(registration['capture_admissions'])==set(plan['capture_sessions']) and
+          g['purpose']=='fresh_generation' and
+          set(registration['capture_admissions'])==(set() if g.get('supply')=='teacher_forced' else set(plan['capture_sessions'])) and
           {s['boot_id'] for s in g['capture_sources'].values()}=={placement['producer_boot']},
           'transferred registration differs from configured producer')
     for n in ('SOURCE-BINDINGS.json','GENERATION.json','REGISTERED.json'):put(root/n,doc[n])
@@ -113,9 +117,74 @@ else:
 def ensure_registration(config,provenance,root):
     if (root/'REGISTERED.json').is_file():return
     from package_roles import require_local
-    cfg=config['roles']['archive'];require_local(root,cfg['budget_bytes'])
-    deadline=time.monotonic()+config['capture_placement']['wait_seconds']
+    cfg = config['roles']['archive']
+    if not root.is_dir():
+        # A new independent client has no mirror yet. Provision only the
+        # configured leaf on its verified local disk.
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        check(root.is_absolute() and root == root.resolve()
+              and str(root) == config['roles']['registration_root']
+              and boot == cfg['boot_id'] != config['capture_placement']['producer_boot'],
+              'invalid registration mirror or archive boot')
+        require_local(root.parent,cfg['budget_bytes'])
+        root.mkdir(mode=0o700,exist_ok=True)
+        syncdir(root.parent)
+    require_local(root,cfg['budget_bytes'])
+    # Teacher forcing has no capture preparation window. The archive role
+    # already supplies its bounded idle lifetime for waiting on the producer.
+    placement=config['capture_placement']
+    wait=placement.get('wait_seconds',cfg.get('idle_seconds'))
+    check(type(wait) in (int,float) and math.isfinite(wait) and wait>0,'invalid registration wait limit')
+    deadline=time.monotonic()+wait
     while not (root/'REGISTERED.json').is_file() and not pull_registration(config,provenance,root):
         remaining=deadline-time.monotonic()
         check(remaining>0 and time.time()<cfg['deadline_epoch'],'producer did not register within the configured lifetime')
         time.sleep(min(remaining,cfg['poll_seconds']))
+
+
+def registered_settings(config, root):
+    """Mirror the exact settings pinned by the producer and archive roles."""
+    plan = config['producer_plan']
+    archive = config['roles']['archive']
+    ref = plan['settings_ref']
+    source = Path(ref['path'])
+    limit = 1 << 20
+    check(config['roles']['settings_ref'] == ref
+          and source.is_absolute() and '..' not in source.parts
+          and type(ref['bytes']) is int and 0 < ref['bytes'] <= limit
+          and re.fullmatch(r'[a-f0-9]{64}', ref['sha256']),
+          'unbound registration settings')
+    target = root / ('SETTINGS-' + ref['sha256'] + '.json')
+    if not target.is_file():
+        transport = archive['closed_pull']
+        host = transport['host']
+        timeout = transport['timeout_seconds']
+        check(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_@.\-]*', host)
+              and type(timeout) in (int, float) and 0 < timeout <= 86400,
+              'invalid settings pull route')
+        reader = """import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+if boot != sys.argv[2] or path != path.resolve() or not path.is_file():
+    raise ValueError('registered settings source boot or path changed')
+with path.open('rb') as stream:
+    sys.stdout.buffer.write(stream.read(int(sys.argv[3]) + 1))
+"""
+        command = shlex.join(['python3', '-B', '-c', reader, str(source),
+                              config['capture_placement']['producer_boot'], str(ref['bytes'])])
+        with stream(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', host, command], timeout) as handle:
+            data = handle.read(ref['bytes'] + 1)
+        check(len(data) == ref['bytes'] and hashlib.sha256(data).hexdigest() == ref['sha256'],
+              'transferred settings differ from the registration')
+        json.loads(data)
+        with temporary(root) as (pending, output):
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+            install(pending, target)
+    check(target == target.resolve(), 'redirected settings mirror')
+    data = target.read_bytes()
+    check(len(data) == ref['bytes'] and hashlib.sha256(data).hexdigest() == ref['sha256'],
+          'local settings mirror changed')
+    return target

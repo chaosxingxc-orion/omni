@@ -14,9 +14,42 @@ def same(a,b):
     return a['sha256']==b['sha256'] and a['bytes']==b['bytes']
 
 
+def bind_initial_deployment(policy_ref, precision_lock_ref, lane_refs, root):
+    """Reissue admission for an unchanged initial adapter on measured new lanes."""
+    policy = read(policy_ref)
+    old = read(policy['admission_ref'])
+    prior = read(old['continuous_activation_ref'])
+    require(policy['kind'] == 'branch_initial' and policy['step'] == old['step'] == 0
+            and old['status'] == 'published_for_fresh_sampling'
+            and old['initial_publication_ref'] == policy['publication_ref']
+            and old['artifact_version'] == policy['version']
+            and old['assets'] == policy['assets']
+            and same(prior['profile_ref'], read(precision_lock_ref)['assets']['profile_ref'])
+            and lane_refs, 'expected the original initial policy and sampling profile')
+    require(all(read(ref)['activation_depth'] == 0 for ref in lane_refs.values()),
+            'initial deployment cannot inherit a switched lane')
+    root = Path(root)
+    evidence = dict(schema='continuous-training-activation-v1',
+                    branch_ref=old['branch_ref'], precision_lock_ref=precision_lock_ref,
+                    profile_ref=prior['profile_ref'], lanes=lane_refs)
+    # Reject an invalid deployment before writing any immutable receipt.
+    verify_activation(old, evidence)
+    activation = write(root / 'INITIAL-ACTIVATION.json', evidence)
+    admission = write(root / 'INITIAL-ADMISSION.json', dict(old, continuous_activation_ref=activation))
+    current = write(root / 'INITIAL-POLICY.json', dict(policy, admission_ref=admission))
+    endpoint = write(root / 'INITIAL-ENDPOINTS.json', dict(
+        schema='continuous-training-endpoints-v1', fixture=False, passed=True,
+        model=policy['model'], policy_version=policy['version'], thinking=False,
+        profile_ref=prior['profile_ref'], asset_manifest_ref=policy['asset_manifest_ref'], lanes=lane_refs))
+    return current, endpoint
+
+
 def verify(pub, evidence):
+    return verify_activation(pub, read(evidence))
+
+
+def verify_activation(pub, record):
     from bounded_tp4 import inference_protocol
-    record=read(evidence)
     binding='branch_ref' if 'branch_ref' in pub else 'checkpoint_ref'
     require(record['schema']=='continuous-training-activation-v1'
             and same(record[binding],pub[binding]),'activation belongs to different policy')
@@ -176,7 +209,9 @@ def activate(config,state,root,*,replacement=None):
             # The fit is a proposal. A queue marker or a new LoRA digest is not a
             # gain decision. Read immutable evidence before acquiring or touching any lane.
             from finite_decision import decide
-            proof=read(state['finite_boundary_evidence_ref'])
+            boundary_ref=state.get('finite_boundary_evidence_ref') or config.get('finite_boundary_evidence_ref')
+            require(boundary_ref is not None,'finite candidate has no closed adoption evidence')
+            proof=read(boundary_ref)
             require(proof['acceptance_roster_ref']==config['finite_acceptance_roster_ref'],
                     'finite boundary used an unregistered evaluation population')
             archive=read(proof['archive_complete_ref'])
@@ -185,7 +220,7 @@ def activate(config,state,root,*,replacement=None):
                     Path(config['archive']['root'])/'archives'/config['run_id'],
                     'finite candidate archive is not bound to the accepted client and run')
             verdict=decide(pub,proof,read)
-            finite_decision=write(root/'FINITE-DECISION.json',dict(verdict,evidence_ref=state['finite_boundary_evidence_ref']))
+            finite_decision=write(root/'FINITE-DECISION.json',dict(verdict,evidence_ref=boundary_ref))
             require(verdict['status']=='accepted','finite candidate held; existing serving policy unchanged')
     opts=spec['continuous_training']
     require(not os.environ.get('OMNI_TIMESHARED_ROLLOUT_REF') and

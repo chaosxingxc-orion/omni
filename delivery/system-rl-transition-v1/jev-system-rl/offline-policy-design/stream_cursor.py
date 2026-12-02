@@ -1,6 +1,31 @@
 """Per-generation package cursor paired with the original optimizer checkpoint."""
+from collections import Counter
+
 from finite_groups import identity
 from reward_kernel import check
+
+
+def package_schedule(settings, world, *, direct_pg):
+    """Resolve one package and optimizer cadence for registration and consumption."""
+    packaging, consume = settings['packaging'], settings['consume']
+    release = packaging['packages_per_policy_release']
+    every = consume['recovery_checkpoint_every_packages']
+    per_step = consume.get('packages_per_optimizer_step', 1)
+    check(all(type(n) is int and n > 0 for n in (release, every, per_step))
+          and every <= release and release % per_step == 0 and every % per_step == 0
+          and (per_step == 1 or direct_pg),
+          'optimizer steps must align with recovery and policy release boundaries')
+    micro = consume.get('recording_micro_batch_size')
+    width = packaging.get('distinct_recordings_per_full_package')
+    if 'recording_micro_batch_size' in consume:
+        check(direct_pg and type(micro) is int and micro > 0 and type(world) is int and world > 0,
+              'fixed recording batches require direct PG and positive recording/device counts')
+        calculated = micro * world
+        check('distinct_recordings_per_full_package' not in packaging
+              or type(width) is int and width == calculated,
+              'package recording count must equal recording micro batch times device count')
+        width = calculated
+    return release, every, per_step, width
 
 
 class StreamCursor:
@@ -8,12 +33,36 @@ class StreamCursor:
         self.flow=flow
         if 'settings_digest' in flow.g:
             check(identity(settings)==flow.g['settings_digest'],'producer and consumer package settings differ')
-        self.release=settings['packaging']['packages_per_policy_release']
-        self.every=settings['consume']['recovery_checkpoint_every_packages']
+        fixed = 'recording_micro_batch_size' in settings['consume']
+        self.release, self.every, self.packages_per_step, per_package = package_schedule(
+            settings, flow.g.get('actor_geometry', {}).get('world'),
+            direct_pg=flow.g.get('supply')=='teacher_forced')
         self.size=len(flow.g['slots'])
-        check(all(type(n) is int and n>0 for n in (self.every,self.release))
-              and self.every<=self.release and type(tail) is bool
+        check(type(tail) is bool
               and (self.size==self.release or tail and self.size<self.release),'invalid package/release cadence')
+        self.recordings_per_package = per_package if fixed else None
+        self.recordings_per_step = None
+        if fixed:
+            check(self.size%self.packages_per_step==0,
+                  'fixed recording batches require complete direct PG macro batches')
+            self.recordings_per_step = per_package * self.packages_per_step
+            refs=flow.g['official_recording_refs']
+            quotas = settings['packaging'].get('recordings_per_node_per_package',
+                                              flow.g.get('recordings_per_node_per_package'))
+            for start in range(0,self.size,self.packages_per_step):
+                seen=set()
+                for slot in flow.g['slots'][start:start+self.packages_per_step]:
+                    if quotas is not None:
+                        scoped = {(m['node'], m['recording']) for m in slot}
+                        check(Counter(node for node, _ in scoped) == quotas and len(scoped) == per_package,
+                              'fixed recording package differs from the configured node quotas')
+                    samples={m['recording'] for m in slot}
+                    check(samples <= refs.keys(), 'fixed macro batch is missing an official recording identity')
+                    official={refs[s] for s in samples}
+                    check(all(isinstance(ref,str) and ref.strip() for ref in official)
+                          and len(samples)==len(official)==per_package and not seen&official,
+                          'fixed macro batch has duplicate or missing official TRAIN recordings')
+                    seen.update(official)
         parent=flow.g.get('predecessor')
         self.offset=0 if parent is None else parent['successful_optimizer_steps']
         self.first=0 if parent is None else parent['next_sequence']
@@ -23,15 +72,29 @@ class StreamCursor:
         if clock is not None:
             check(set(clock)==set(self.state) and clock['generation']==flow.key and type(clock['through']) is int
                   and -1<=clock['through']<self.size and type(clock['successful_optimizer_steps']) is int
-                  and self.offset<=clock['successful_optimizer_steps']<=self.offset+clock['through']+1,'wrong recovery clock')
+                  and ((clock['through']+1)%self.packages_per_step==0 or clock['through']+1==self.size)
+                  and self.offset<=clock['successful_optimizer_steps']<=
+                      self.offset+(clock['through']+self.packages_per_step)//self.packages_per_step,
+                  'wrong recovery clock')
             self.state=dict(clock)
 
+    def next_ordinals(self):
+        start=self.state['through']+1
+        return range(start,min(start+self.packages_per_step,self.size))
+
     def advance(self,manifest,updated):
-        n=self.state['through']+1
-        self.flow._check_manifest(manifest,n)
+        return self.advance_batch([manifest],updated)
+
+    def advance_batch(self,manifests,updated):
+        ordinals=self.next_ordinals()
+        check(len(ordinals)>0 and len(manifests)==len(ordinals),'incomplete optimizer macro batch')
         check(type(updated) is bool,'missing optimizer result')
+        chain=self.state['package_chain']
+        for n, manifest in zip(ordinals,manifests,strict=True):
+            self.flow._check_manifest(manifest,n)
+            chain=identity([chain,identity(manifest)])
         self.state=dict(self.state,through=n,successful_optimizer_steps=self.state['successful_optimizer_steps']+int(updated),
-                        package_chain=identity([self.state['package_chain'],identity(manifest)]))
+                        package_chain=chain)
         return (n+1)%self.every==0 or n+1==self.size
 
     def verify_prefix(self,archive):
