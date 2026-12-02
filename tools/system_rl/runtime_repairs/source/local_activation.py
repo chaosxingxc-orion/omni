@@ -99,7 +99,13 @@ def install_rows(worker, rows):
                 import decode_tiled_attention
                 require(hashlib.sha256(Path(decode_tiled_attention.__file__).read_bytes()).hexdigest()==row_config['decode_attention_sha256'],
                         'decode attention implementation changed')
-            decode_layer_graph.attach(worker,settings)
+            geometry = {k:v for k,v in row_config.get('lora_row_geometry',{}).items() if k!='source_sha256'}
+            if geometry.get('paired_b'):
+                from lora_row_precision import validate_graph_geometry
+                validate_graph_geometry(geometry)
+                decode_layer_graph.attach(worker,settings,paired_b=True)
+            else:
+                decode_layer_graph.attach(worker,settings)
             grouped['decode_layer_graph']=settings
     return dict(rank=rank, family=precision, **grouped)
 

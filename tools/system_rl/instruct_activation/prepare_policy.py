@@ -275,6 +275,8 @@ def _prepare(config,output):
         loader=importlib.util.spec_from_file_location('lora_row_precision',source)
         mod=importlib.util.module_from_spec(loader);loader.loader.exec_module(mod)
         mod.validate(config['lora_row_geometry'])
+        if 'decode_layer_graph' in config:
+            mod.validate_graph_geometry(config['lora_row_geometry'])
         shutil.copyfile(source,impl/source.name)
         grouped['lora_row_geometry']=dict(config['lora_row_geometry'],source_sha256=pin(source)['sha256'])
     if cache_projections:
@@ -430,4 +432,10 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config',type=Path,required=True)
     p.add_argument('--output',type=Path,required=True)
-    a=p.parse_args();prepare(read(a.config),a.output)
+    p.add_argument('--profile',type=Path,help='Resolve config macros from the shared deployment profile')
+    a=p.parse_args()
+    config=read(a.config)
+    if a.profile:
+        from config_profile import resolve
+        config=resolve(config,read(a.profile))
+    prepare(config,a.output)

@@ -17,6 +17,21 @@ def validate(spec):
         raise ValueError('invalid configured O LoRA A row geometry')
 
 
+def validate_graph_geometry(spec):
+    validate(spec)
+    if spec.get('paired_b') and (spec['site'] != 'qkvo_lora_a' or spec['layers'] != list(range(48))):
+        raise ValueError('paired graph LoRA B requires complete Q/K/V/O LoRA geometry')
+
+
+def project_b(x, weight, length):
+    """Use the same BF16 grouped operation for full and TP-local output widths."""
+    import torch_npu
+    y, = torch_npu.npu_grouped_matmul(x=[x.contiguous()],
+        weight=[weight.T.contiguous().unsqueeze(0)], split_item=2,
+        group_list_type=1, group_type=0, group_list=length)
+    return y
+
+
 def fixed_rows(linear,x,w,tile):
     import torch
     pieces=[]
@@ -41,15 +56,20 @@ def attach(text,spec):
     def install(kind,module_name,width,branches):
         original=getattr(runtime,kind)
         active=[]
+        adapter_rank = spec.get('adapter_rank',8)
+        b_shapes = {(2048, adapter_rank)} if kind == 'row' else {(4096, adapter_rank), (512, adapter_rank)}
         class Mode(TorchFunctionMode):
             def __torch_function__(self,func,types,args=(),kwargs=None):
-                if func is torch.nn.functional.linear and len(args)>=2 and args[1].shape==(spec.get('adapter_rank',8),width):
+                weight = tuple(args[1].shape) if func is torch.nn.functional.linear and len(args)>=2 else None
+                is_a = weight == (adapter_rank, width)
+                is_b = spec.get('paired_b') and weight in b_shapes
+                if is_a or is_b:
                     x,w=args[:2]
                     if (torch.is_grad_enabled() or kwargs or len(args)!=2 or x.ndim!=2
                             or x.dtype!=w.dtype or x.dtype!=torch.bfloat16 or x.device.type!='npu'):
                         raise ValueError('unexpected LoRA A ABI: '+kind)
-                    active[-1][1]+=1
-                    return grouped_linear(x,w) if tile is None else fixed_rows(func,x,w,tile)
+                    active[-1][1 if is_a else 2]+=1
+                    return grouped_linear(x,w,b_rank=adapter_rank if is_b else None) if tile is None else fixed_rows(func,x,w,tile)
                 return func(*args,**(kwargs or {}))
         @wraps(original)
         def bounded(*a,**kw):
@@ -62,11 +82,12 @@ def attach(text,spec):
             mod=getattr(text.layers[i].self_attn,module_name)
             def enter(m,a,n=i):
                 if active:raise ValueError('nested projection: '+kind)
-                active.append([n,0])
+                active.append([n,0,0])
             def leave(m,a,result):
-                _,calls=active.pop()
-                if result is not None and calls != branches*m.lora_a_stacked[0].shape[0]:
-                    raise ValueError(f'incomplete {kind} LoRA A consumption: {calls}')
+                _,a_calls,b_calls=active.pop()
+                expected = branches*m.lora_a_stacked[0].shape[0]
+                if result is not None and (a_calls != expected or b_calls != (expected if spec.get('paired_b') else 0)):
+                    raise ValueError(f'incomplete {kind} LoRA consumption: A={a_calls}, B={b_calls}')
             stack.callback(mod.register_forward_pre_hook(enter).remove)
             stack.callback(mod.register_forward_hook(leave,always_call=True).remove)
         setattr(runtime,kind,bounded)
@@ -90,6 +111,8 @@ def grouped_linear(x,w,*,b_rank=None):
                          f'weight={w.shape}/{w.dtype}/{w.device}')
     def project(flat,weight):
         sizes=torch.tensor([len(flat)],device=flat.device,dtype=torch.int64)
+        if b_rank is not None:
+            return project_b(flat,weight,sizes)
         y,=torch_npu.npu_grouped_matmul(x=[flat.contiguous()],weight=[weight.T.contiguous().unsqueeze(0)],
             split_item=2,group_list_type=1,group_type=0,group_list=sizes)
         return y

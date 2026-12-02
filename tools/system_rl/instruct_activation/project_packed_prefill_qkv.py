@@ -40,6 +40,9 @@ def edit(s):
                 q,k,v = [torch.where(mask, base_part + torch.nn.functional.linear(u.contiguous(), b)*scale,
                                      base_part)
                          for base_part,u,b in zip(parts[:3],parts[3:],local_b,strict=True)]''')
+    if '    def apply_b(x, weight, length):' in s:
+        s = once(s, 'torch.nn.functional.linear(u.contiguous(), b)*scale',
+                 'apply_b(u.contiguous(), b, length)*scale')
     compile(s, 'decode_layer_graph.py', 'exec')
     return s
 

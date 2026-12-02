@@ -19,7 +19,7 @@ def validate(config):
         raise ValueError('ordered unique decode batch sizes required')
 
 
-def attach(worker, config):
+def attach(worker, config, *, paired_b=False):
     import torch
     import torch_npu
     from vllm.distributed import tensor_model_parallel_all_reduce as reduce
@@ -27,6 +27,7 @@ def attach(worker, config):
     from rope_table_compute import inverse_frequencies, tables
     from local_activation import is_decode
     from decode_expert_owners import grouped
+    from lora_row_precision import project_b
 
     validate(config)
     text = worker.model_runner.get_model().language_model.model
@@ -48,6 +49,9 @@ def attach(worker, config):
         f=x.float()
         return w*(f*torch.rsqrt(f.square().mean(-1,keepdim=True)+eps)).bfloat16()
 
+    def apply_b(x, weight, length):
+        return project_b(x, weight, length) if paired_b else torch.nn.functional.linear(x, weight)
+
     def compute_projection(x, mask, pieces, qkv, length):
         outs=[]
         for base, a, b in pieces:
@@ -55,7 +59,7 @@ def attach(worker, config):
                 split_item=2,group_list_type=1,group_type=0,group_list=length)
             u,=torch_npu.npu_grouped_matmul(x=[x.contiguous()],weight=[a.T.contiguous().unsqueeze(0)],
                 split_item=2,group_list_type=1,group_type=0,group_list=length)
-            delta=torch.nn.functional.linear(u,b)
+            delta=apply_b(u,b,length)
             if qkv:
                 width=raw.shape[-1]//4
                 raw=raw[:,rank*width:(rank+1)*width]
