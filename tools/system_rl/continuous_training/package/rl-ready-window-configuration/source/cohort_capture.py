@@ -467,6 +467,8 @@ def dispatch_native_workflows(workflows, concurrency, runtime, *, demand=None):
         async def episode(work):
             nonlocal requests, completed, failure
             sample_id, pipeline, admit, consume, transport, close, store = work
+            skipped=set()
+            early=getattr(pipeline,"first_error",None)
             async def contact(packet):
                 nonlocal requests, first_submit
                 key = await gate.acquire(packet['stage'],sample_id) if gate else await limit.acquire()
@@ -490,6 +492,9 @@ def dispatch_native_workflows(workflows, concurrency, runtime, *, demand=None):
                 try:
                     stage = node['id']
                     require(sid==sample_id and set(parents)==set(node['needs']), 'foreign TRAIN stage')
+                    if early and stage in ('S2','D') and early()['status']!='pass':
+                        skipped.add(stage)
+                        return dict(requests=0, skipped=True)
                     calls = pipeline.calls(stage)
                     # Join all already submitted work before surfacing a failure.
                     replies = await asyncio.gather(*(contact(p) for p,_ in calls), return_exceptions=True)
@@ -505,8 +510,13 @@ def dispatch_native_workflows(workflows, concurrency, runtime, *, demand=None):
                         failure = exc
                     raise
 
-            await invoke(graph, sample_id, execute, profile['timeout_seconds'])
-            require(set(pipeline.stages)>=dict(SYSTEM_DAG).keys(), 'openJiuwen left an unfinished TRAIN stage')
+            execution_graph=graph
+            if early:
+                # Both independent roots run concurrently. S2 must observe the
+                # result of both to avoid issuing a doomed extraction.
+                execution_graph=dict(graph,dag=[dict(n,needs=['P','S1']) if n['id']=='S2' else n for n in graph['dag']])
+            await invoke(execution_graph, sample_id, execute, profile['timeout_seconds'])
+            require(set(pipeline.stages)|skipped>=dict(SYSTEM_DAG).keys(), 'openJiuwen left an unfinished TRAIN stage')
             store(close())
             completed += 1
 
@@ -912,7 +922,15 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
     require(read(pin(root/'CONSUMER.json'))['sampling_distribution']==profile['sampling'],'consumer behavior distribution differs from actual sampler')
     mapping=read(read(pin(root/'CONSUMER.json'))['recording_map_ref'])
     origins={r['recording_ref_id']:r for r in mapping['records']}
-    replicates=1 if boundary_scope else learning['kernel']['G']
+    early_rule=c.get('first_error')
+    if early_rule is not None:
+        from train_first_error import validate
+        validate(early_rule)
+        require(route_evidence and not boundary_scope and c.get('native_workflow_ref')
+                and config['finite_capture']['admission']=='native_route_evidence','first-error is TRAIN mining only')
+        keys=[(draw['record']['sample_id'],draw['record']['recording_ref_id']) for draw in plan['draws']]
+        require(len(set(keys))==len(keys),'duplicate TRAIN recording in first-error window')
+    replicates=1 if boundary_scope or early_rule else learning['kernel']['G']
     boundary_inputs = (read(pin(root/'BOUNDARY-INPUTS.json'))['recordings']
                        if boundary_scope is not None else {})
     concurrency=episode_concurrency(config,plan,lane,replicates)
@@ -942,6 +960,16 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
             if draw_index is not None and index!=draw_index:return
             if lane is not None and assignments[index]!=lane:return
             directory=root/'groups'/str(d['draw_index']);directory.mkdir(parents=True,exist_ok=True)
+            def publish_first_error(episode,episode_ref):
+                from train_first_error import marker
+                record=d['record']
+                require(record['split']=='TRAIN' and not record['synthetic_fixture']
+                        and episode['replicate']==0,'invalid first-error recording')
+                save(marker(root,record['sample_id'],record['recording_ref_id']),dict(
+                    schema='omni-first-error-v1',split='TRAIN',sample_id=record['sample_id'],
+                    recording=record['recording_ref_id'],annotation=episode['annotation_sha256'],
+                    run=plan['version'],policy=config['policy']['current_ref'],endpoint=c['endpoint_policy_ref'],
+                    rule=early_rule,result=episode['first_error'],episode=episode_ref))
             def count_episode(episode):
                 for item in episode['calls']:
                     node=item['packet']['stage'];limit=item['packet']['wire']['max_tokens']
@@ -978,6 +1006,8 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
             def remember(k,episode):
                 require(k not in episodes and episode['replicate']==k and
                         episode['episode_id']==d['group_id']+':e'+str(k),'episode belongs to another draw')
+                if early_rule:
+                    publish_first_error(episode,pin(directory/f'episode-{k}'/'GENERATED.json'))
                 episodes[k]=episode
                 if c.get('completion_tokens_by_node'):
                     count_episode(episode)
@@ -1046,6 +1076,9 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
                         result['boundary'] = dict(scope=boundary_scope, condition=digest(context),
                             recording=d['record']['recording_ref_id'],sample_id=d['record']['sample_id'],
                             source_record_sha256=annotation['source_record_sha256'])
+                    if early_rule:
+                        result.update(annotation_sha256=annotation['source_record_sha256'],
+                                      first_error=pipeline.first_error(final=True))
                     save(ep/'GENERATED.json',result)
                     return result
                 def call(packet,parse):
@@ -1161,6 +1194,14 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
                     if sdk:
                         pipeline = SystemStages(session,sample,prepared,stages,ps,transform,
                                                 parent_sink=sink,s1_roots=s1_roots)
+                        if early_rule:
+                            from train_first_error import judge,outcome
+                            def classify(call):
+                                node=call['packet']['stage']
+                                return judge(node,call['online'],call['output'],
+                                             labels_for(node,call['online'],annotation),early_rule)
+                            pipeline.first_error=lambda final=False:outcome(
+                                pending,classify,reached_d=not final or any(x['packet']['stage']=='D' for x in pending))
                         return sample['sample_id'],pipeline,admit,consume,transport,close_episode
                     if workflow_batch:
                         def workflow():

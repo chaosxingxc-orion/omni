@@ -126,7 +126,7 @@ class Material:
         self.decision_inputs={}
         self.coverage=Counter()
 
-    def scope(self, scope, session, sample, annotation, task_profile, limits, *, routes=(), scorer=None):
+    def scope(self, scope, session, sample, annotation, task_profile, limits, *, routes=(), scorer=None, sites=None):
         """Produce all admissible native conditions for one task-specific TRAIN row."""
         from cohort_capture import labels_for
         from curriculum import fold_gate
@@ -149,6 +149,10 @@ class Material:
             status,payload=self.system(routes,annotation,scorer,limits['D'])
             return status, [] if payload is None else [(identity(sorted(r.closure_digest for r in routes)),payload)]
         if scope=='D':
+            if sites is not None:
+                check(len(routes)==len(sites)==1 and routes[0].packet['branch']==sites[0]['branch']
+                      and routes[0].packet['wire_sha256']==sites[0]['original_wire'],
+                      'failed D decision does not match reconstructed native input')
             rows=[(r.closure_digest,*self.decision(r.runtime,r.packet,annotation,scorer,limits['D'])) for r in routes]
         else:
             packets={}
@@ -178,7 +182,14 @@ class Material:
                 if not packets:
                     return ('missing_label' if labels_for('S1',dict(type_universe=[]),annotation) is None
                             else 'unreachable'), []
-            rows=[(key,*self.node(session,p,annotation,task_profile,limits[scope])) for key,p in packets.items()]
+            if sites is not None:
+                wanted={(s['branch'],s['original_wire']) for s in sites}
+                packets={key:p for key,p in packets.items()
+                         if (p['branch'],p.get('original_packet',p)['wire_sha256']) in wanted}
+                check(len(packets)==len(wanted),'failed TRAIN decision does not match reconstructed native input')
+            observed={(s['branch'],s['original_wire']):s['observed_text'] for s in sites or ()}
+            rows=[(key,*self.node(session,p,annotation,task_profile,limits[scope],
+                                  observed_text=observed.get((p['branch'],p.get('original_packet',p)['wire_sha256'])))) for key,p in packets.items()]
         chosen=[(key,payload) for key,status,payload in rows if status=='admitted']
         if chosen:
             return 'admitted',chosen
@@ -241,8 +252,8 @@ class Material:
               'native position encoder changed')
         return tokens,dict(prompt_ids=ids,positions=pos.tolist())
 
-    def node(self, session, packet, annotation, profile, limit):
-        disposition,payload=local_events(session,packet,annotation,profile,limit)
+    def node(self, session, packet, annotation, profile, limit, *, observed_text=None):
+        disposition,payload=local_events(session,packet,annotation,profile,limit,observed_text=observed_text)
         if disposition!='admitted':
             return disposition,None
         return self._simple(packet,payload)
@@ -359,7 +370,7 @@ class Material:
             audio=self.audio,audio_blob=self.blob,factors=[factor_inputs[j] for j in use]))
 
 
-def seal_material(root, scope, sample, states, disposition, binding, *, pin, coverage=None):
+def seal_material(root, scope, sample, states, disposition, binding, *, pin, coverage=None, first_error_ref=None):
     """Return a native candidate index reference for the configured task TRAIN shard."""
     from pg_producer import factor_lengths
     check(sample['split']=='TRAIN' and root==root.resolve()
@@ -381,6 +392,8 @@ def seal_material(root, scope, sample, states, disposition, binding, *, pin, cov
         roster.append(dict(condition=condition,material_ref=pin(path),factor_lengths=factor_lengths(dict(content,node=scope))))
     value=dict(schema='omni-native-train-candidate-index-v1',**header,source_reference=sample['reference_id'],
                states=roster,disposition=disposition)
+    if first_error_ref is not None:
+        value['first_error_ref']=first_error_ref
     if coverage is not None:
         value['coverage']=dict(coverage)
     path=root/'index'/(identity(value)+'.json')

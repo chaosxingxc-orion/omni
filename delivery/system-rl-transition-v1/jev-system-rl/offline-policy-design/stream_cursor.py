@@ -53,7 +53,9 @@ class StreamCursor:
             refs=flow.g['official_recording_refs']
             quotas = settings['packaging'].get('recordings_per_node_per_package',
                                               flow.g.get('recordings_per_node_per_package'))
-            if dispatch:
+            early=settings['packaging'].get('first_error')
+            check(early==flow.g.get('first_error'),'generation early-stop rule changed')
+            if dispatch and not early:
                 mixes=flow.g['recording_mix']
                 debt=dict(flow.g['recording_debt_before'])
                 check(quotas==flow.g['recording_targets'] and set(quotas)==set(debt)
@@ -64,7 +66,14 @@ class StreamCursor:
             for start in range(0,self.size,self.packages_per_step):
                 seen=set()
                 for ordinal,slot in enumerate(flow.g['slots'][start:start+self.packages_per_step],start):
-                    if dispatch:
+                    if early:
+                        scoped={(m['node'],m['recording']) for m in slot}
+                        actual=Counter(n for n,_ in scoped)
+                        check(len(scoped)==per_package and actual.keys()<=set(flow.g['nodes'])
+                              and len(flow.g['recording_mix'])==self.size and
+                              flow.g['recording_mix'][ordinal]=={n:actual[n] for n in flow.g['nodes']},
+                              'first-error package does not match its actual recording roster')
+                    elif dispatch:
                         validate_mix(slot,quotas,mixes[ordinal])
                         for node in quotas:
                             debt[node]+=quotas[node]-mixes[ordinal][node]
@@ -79,7 +88,7 @@ class StreamCursor:
                           and len(samples)==len(official)==per_package and not seen&official,
                           'fixed macro batch has duplicate or missing official TRAIN recordings')
                     seen.update(official)
-            if dispatch:
+            if dispatch and not early:
                 check(debt==flow.g['recording_debt_after'],'mixed generation debt differs from contents')
         parent=flow.g.get('predecessor')
         self.offset=0 if parent is None else parent['successful_optimizer_steps']

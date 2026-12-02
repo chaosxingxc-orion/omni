@@ -1,0 +1,19 @@
+{
+  "packaging": {
+    "ready_dispatch": {
+      "lookahead_packages": 2,
+      "feedback_interval_seconds": 0.5
+    },
+    "packages_per_policy_release": 2,
+    "generations_in_run": 1,
+    "first_error": {
+      "p_max_rank": 1
+    }
+  },
+  "consume": {
+    "recording_micro_batch_size": 2,
+    "packages_per_optimizer_step": 2,
+    "recovery_checkpoint_every_packages": 2,
+    "queue_retention": "after_archived_checkpoint"
+  }
+}

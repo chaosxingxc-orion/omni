@@ -48,7 +48,7 @@ def advance(old, clock, old_contract, last_ref, msg, settings):
               and new.g['completion_tokens_by_node']==old.g['completion_tokens_by_node']
               and new.g.get('lora_arithmetic')==old.g.get('lora_arithmetic'),
               'direct PG successor changed TRAIN cursors or scoring law')
-    if 'recording_mix' in new.g:
+    if 'recording_targets' in new.g:
         same = (old.g.get('recording_targets')==new.g['recording_targets']
                 and old.g.get('sampling_phase')==new.g.get('sampling_phase'))
         expected=old.g['recording_debt_after'] if same else dict.fromkeys(new.g['recording_targets'],0)

@@ -769,6 +769,8 @@ def capture(config, request_ref, request, root, *, prepare_only=False):
                     source.get('rollout_scope') == 'system' and not source['native']['enabled'],
                     'independent TRAIN route evidence requires the configured workflow')
             source['capture']['native_workflow_ref'] = spec['native_workflow_ref']
+            if 'first_error' in spec:
+                source['capture']['first_error']=spec['first_error']
             if 'train_demand' in spec:
                 source['capture']['train_demand'] = spec['train_demand']
     if boundary_scope=='system':
@@ -940,7 +942,7 @@ def check_window_accounting(cohort, registry, *, system=False):
     import sqlite3
     plan = read(cohort/'SELECTED.json')
     source = read(cohort/'INPUT.json')
-    size = (1 if source['capture'].get('native_boundary_scope')
+    size = (1 if source['capture'].get('native_boundary_scope') or source['capture'].get('first_error')
             else read(source['learning_config_ref'])['kernel']['G'])
     with sqlite3.connect(Path(registry).as_uri()+'?mode=ro', uri=True) as db:
         for draw in plan['draws']:
@@ -1355,7 +1357,10 @@ def produce(iteration_path, experiment_path, site, *, prepare_only=False):
                 queue_settings=read(plan['settings_ref'])
                 packaging=queue_settings['packaging']
                 dispatch=dispatch_settings(packaging)
-                if dispatch:
+                if 'first_error' in packaging:
+                    from train_first_error import validate
+                    spec['first_error']=validate(packaging['first_error'])
+                elif dispatch:
                     _,_,_,width=package_schedule(queue_settings,plan['actor_geometry']['world'],direct_pg=True)
                     targets=packaging.get('recordings_per_node_per_package')
                     if targets is None:

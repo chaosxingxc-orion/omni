@@ -187,6 +187,14 @@ def plan(c,read=pinned,*,reserved=None,lora_arithmetic=None, persist_mix=False, 
     packages, _, packages_per_step, width = package_schedule(settings, geom['world'], direct_pg=pg)
     check(type(width) is int and width > 0, 'missing positive package recording count')
     by_node=packaging.get('recordings_per_node_per_package')
+    early=packaging.get('first_error')
+    if early is not None:
+        from train_first_error import validate
+        validate(early)
+        check(pg and dispatch and c['task_train'].get('native_materializer_ref') and by_node is None
+              and 'sampling_curriculum' not in packaging and set(c['nodes'])=={'P','S1','S2','D'},
+              'first-error packages require the four decision scopes and no per-node quota')
+        by_node=dict.fromkeys(c['nodes'],0)
     phase_id=None
     if 'sampling_curriculum' in packaging:
         check(by_node is None, 'configure fixed node quotas or a sampling curriculum')
@@ -206,7 +214,7 @@ def plan(c,read=pinned,*,reserved=None,lora_arithmetic=None, persist_mix=False, 
         source_nodes = set(train['cursor_scopes'] if 'shared_dataset_ref' in train else train['sources'])
         check(required_scopes <= source_nodes,
               'configure an independent TRAIN source for every scheduled task')
-        check(by_node and sum(by_node.values())==width
+        check(by_node and (early or sum(by_node.values())==width)
               and set(by_node)<=source_nodes and len({s['boot_id'] for s in sessions.values()})==1,
               'direct PG requires task TRAIN sources and explicitly configured quotas')
         if 'previous_generation_ref' in c:
@@ -219,7 +227,7 @@ def plan(c,read=pinned,*,reserved=None,lora_arithmetic=None, persist_mix=False, 
             from pg_materialize_shard import generation_materializers
             materializers = generation_materializers(c,read=read)
         debt=None
-        if dispatch and before is not None and prev.g.get('recording_targets')==by_node and prev.g.get('sampling_phase')==phase_id:
+        if dispatch and not early and before is not None and prev.g.get('recording_targets')==by_node and prev.g.get('sampling_phase')==phase_id:
             debt=prev.g.get('recording_debt_after')
         feedback=journal=None
         if persist_mix and dispatch:
@@ -244,7 +252,7 @@ def plan(c,read=pinned,*,reserved=None,lora_arithmetic=None, persist_mix=False, 
                 environment=c['environment_ref']['sha256'],upstream=c['upstream_ref']['sha256'],
                 packages=packages,quotas=by_node,geometry=geom,before=before,
                 resolve=resolve,distinct_recording_window_packages=packages_per_step if fixed_recordings else None,
-                dispatch=dispatch,debt=debt,feedback=feedback,journal=journal)
+                dispatch=dispatch,debt=debt,feedback=None if early else feedback,journal=journal,first_error_width=width if early else None)
     else:
         slots=generation_slots(roster,width,bindings,recordings_by_node=by_node)
     g=dict(schema='finite-package-generation-v1',purpose='fresh_generation',generation=0,scope='mixed_node',
@@ -278,7 +286,10 @@ def plan(c,read=pinned,*,reserved=None,lora_arithmetic=None, persist_mix=False, 
             native_verifier=c['native_verifier_ref']['sha256'],
             train_cursors_before=reservations[0]['before'],train_cursors_after=reservations[-1]['after'],
             train_reservations=identity(reservations))
-    if dispatch:
+    if early:
+        g.update(first_error=early,recording_mix=[{n:len(rows) for n,rows in r['selected'].items()}
+                                                 for r in reservations])
+    elif dispatch:
         g.update(recording_targets=by_node,recording_debt_before=reservations[0]['debt_before'],
                  recording_debt_after=reservations[-1]['debt_after'],
                  recording_mix=[{n:len(rows) for n,rows in r['selected'].items()} for r in reservations])

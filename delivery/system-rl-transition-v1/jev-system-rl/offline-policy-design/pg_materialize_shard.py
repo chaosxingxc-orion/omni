@@ -389,6 +389,15 @@ def generation_materializers(plan, *, read=pinned, pin=release_ref):
     check(job['schema']=='omni-on-demand-pg-materializer-v1' and
           set(job['scopes'])==set(plan['nodes']), 'unregistered native materializer scopes')
     require_local(root,job['storage_budget_bytes'])
+    early=read(plan['settings_ref'])['packaging'].get('first_error') if 'settings_ref' in plan else None
+    if early:
+        from train_first_error import select,validate
+        validate(early)
+        for session in plan['capture_sessions'].values():
+            check(isinstance(session.get('capture_root'),str) and Path(session['capture_root']).is_absolute(),
+                  'first-error session requires its native cohort capture_root')
+        check('system' not in plan['nodes'] and 'shared_dataset_ref' in plan['task_train'],
+              'first-error mining uses local decisions from official TRAIN')
     settings=read(job['candidate_profile_ref'])
     check(settings['completion_tokens_by_node']==plan['completion_tokens_by_node'],
           'candidate and scoring completion horizons differ')
@@ -412,6 +421,8 @@ def generation_materializers(plan, *, read=pinned, pin=release_ref):
             if scope in ('D','system'):
                 cfg.update({k:job[k] for k in ('official_scorer_assets_ref','official_scorer_workspace')})
             routes={}
+            if early and scope in ('S2','D'):
+                cfg.setdefault('journal_read_roots',[s['capture_root'] for s in plan['capture_sessions'].values()])
             if 'route_catalog_ref' in config:
                 catalog=read(config['route_catalog_ref'])
                 check(scope in ('S2','D','system') and catalog['schema']=='omni-native-route-catalog-v1'
@@ -442,22 +453,49 @@ def generation_materializers(plan, *, read=pinned, pin=release_ref):
                       'stable TRAIN material locator differs from its cursor')
                 sample=read(raw['sample_ref'])
             check(sample['sample_id']==row['recording'], 'stable TRAIN sample differs from its locator')
-            witness=lookup(sample) if lookup is not None else routes.get(row['recording'],[])
+            selection=None
+            if early:
+                selection=select(plan['capture_sessions'].values(),sample,plan['policy_ref'],early,scope,read,pin)
+                if selection is None or not selection['sites']:
+                    if selection is None and cached_only:
+                        return None
+                    # An absent verdict may still arrive. Only an observed,
+                    # completed recording can be excluded from a node's intake.
+                    disposition='unresolved' if selection is None else 'no_signal'
+                    index=dict(schema='omni-native-train-candidate-index-v1',scope=scope,split='TRAIN',
+                               environment=plan['environment_ref']['sha256'],upstream=plan['upstream_ref']['sha256'],
+                               recording=sample['sample_id'],source_reference=sample['reference_id'],states=[],
+                               disposition=disposition,first_error_ref=selection['ref'] if selection else None)
+                    path=root/'index'/(identity(index)+'.json')
+                    put(path,index)
+                    return pin(path)
+                witness=[]
+                if scope in ('S2','D'):
+                    path=selection['episode']/ROUTE_FILES[scope]
+                    check(path.is_file(),'closed first error lacks its native parent witness')
+                    witness=[pin(path)]
+            else:
+                witness=lookup(sample) if lookup is not None else routes.get(row['recording'],[])
             locator = [row['input_ref'],row['row_index'],raw['business_ref']] if 'row_index' in row else row['input_ref']
             inputs=[locator,witness,{k:cfg[k]['sha256'] for k in
                     ('profile_ref','candidate_profile_ref','environment_ref','upstream_ref','native_verifier_ref')},
                     cfg.get('official_scorer_assets_ref')]
             if 'official_train_audio_roots' in cfg:
                 inputs.append(cfg['official_train_audio_roots'])
+            if selection:
+                inputs.append(selection['ref'])
             key=identity(inputs)
             cache=root/'resolved'/scope/(key+'.json')
             if cache.is_file():
                 return read(pin(cache))['index_ref']
-            if cached_only:
+            if cached_only and not selection:
                 return None
             if scope not in materializers:
                 materializers[scope]=_materializer(cfg,root,bound,read=read,pin=pin,scorer_cache=scorer_cache)
-            index=materializers[scope](dict(raw,native_parent_witness_refs=witness),sample)
+            row_input=dict(raw,native_parent_witness_refs=witness)
+            if selection:
+                row_input.update(first_error_sites=selection['sites'],first_error_ref=selection['ref'])
+            index=materializers[scope](row_input,sample)
             if read(index)['disposition']!='unresolved':
                 put(cache,dict(index_ref=index))
             return index
@@ -660,12 +698,12 @@ def _materializer(cfg, root, bound, *, read, pin, scorer_cache=None):
                     projection=verified_route(native,sample,prep,observed,activations)
                 routes.append(projection)
             verdict,states=mat.scope(scope,owner,sample,annotation,profile['tasks'].get(scope),
-                                     settings['actions_by_node'],routes=routes,scorer=scorer)
+                                     settings['actions_by_node'],routes=routes,scorer=scorer,sites=row.get('first_error_sites'))
         except Unknown:
             verdict,states='unresolved',[]
         # Do not turn integrity checks and model/renderer failures into row skips.
         # Keep the record in the independent roster even when it has no signal.
-        return seal_material(root,scope,sample,states,verdict,binding,pin=pin,coverage=mat.coverage)
+        return seal_material(root,scope,sample,states,verdict,binding,pin=pin,coverage=mat.coverage,first_error_ref=row.get('first_error_ref'))
     return one
 
 

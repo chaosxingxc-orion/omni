@@ -36,13 +36,13 @@ def send_feedback(path, value, *, authorize=None):
 
 
 def mix_package(streams, cursors, quotas, adjudicate, cached, *, debt, anchor, scan_limit,
-                used, excluded_recordings, notify):
+                used, excluded_recordings, notify, first_error_width=None):
     selected = {n: [] for n in quotas}
     counts = {n: Counter() for n in quotas}
     exhausted, held = {}, {}
     excluded = set(excluded_recordings)
     after = cursors
-    width = sum(quotas.values())
+    width = first_error_width or sum(quotas.values())
     remaining_scan = dict.fromkeys(quotas, scan_limit)
     left = width
 
@@ -55,6 +55,9 @@ def mix_package(streams, cursors, quotas, adjudicate, cached, *, debt, anchor, s
             node = max(sorted(need), key=lambda n: (need[n], quotas[n]))
             # Take a fair share, then lend spare places to any eligible node.
             count = min(left, max(1, need[node]))
+            if first_error_width:
+                node=min(available,key=lambda n:(after[n]['shard'],after[n]['offset'],len(selected[n]),n))
+                count=1
             if remaining_scan[node] <= 0 and not after[node]['deferred']:
                 available.remove(node)
                 continue
@@ -83,14 +86,21 @@ def mix_package(streams, cursors, quotas, adjudicate, cached, *, debt, anchor, s
             held.update(part['held'])
             exhausted[node] = part['exhausted'][node]
             left -= len(chosen)
-            if len(chosen) < count or exhausted[node]:
+            observed=sum(part['counts'][node].get(status,0) for status in
+                         ('admitted','no_signal','unreachable','missing_label'))
+            if (first_error_width and observed and remaining_scan[node]==0
+                    and not exhausted[node] and node not in held and not after[node]['deferred']):
+                # A complete scan of known rows may contain no errors. Keep
+                # scanning TRAIN; the scan width is not a minimum error rate.
+                remaining_scan[node]=scan_limit
+            elif len(chosen) < count or exhausted[node]:
                 available.remove(node)
             notify(selected, counts)
     body = dict(schema='omni-mixed-train-reservation-v1', anchor=anchor, before=cursors, after=after,
                 quotas=quotas, selected=selected, counts={n:dict(c) for n,c in counts.items()},
                 held=held, exhausted={n:streams.end(n,after[n]) for n in quotas},
                 debt_before=dict(debt),
-                debt_after={n:debt[n]+quotas[n]-len(selected[n]) for n in quotas})
+                debt_after=dict.fromkeys(quotas,0) if first_error_width else {n:debt[n]+quotas[n]-len(selected[n]) for n in quotas})
     return dict(body, digest=identity(body))
 
 

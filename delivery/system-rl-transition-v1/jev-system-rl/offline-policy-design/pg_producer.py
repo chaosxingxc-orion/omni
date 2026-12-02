@@ -17,12 +17,13 @@ class UnresolvedTrainRoute(ValueError):
 
 
 def reserve(cfg, read_ref, *, anchor, environment, upstream, packages, quotas, geometry, before=None,
-            resolve=None, distinct_recording_window_packages=None, dispatch=None, debt=None, feedback=None, journal=None):
+            resolve=None, distinct_recording_window_packages=None, dispatch=None, debt=None, feedback=None, journal=None, first_error_width=None):
     """Reserve model-independent inputs, before waiting for anchor score tables."""
     streams = TaskTrainSources.from_config(cfg, read_ref)
     cursors = streams.initial() if before is None else before
     slots, bindings, reservations, used = [], {}, [], set()
     indexes={}
+    width=first_error_width or sum(quotas.values())
 
     if dispatch is not None:
         check('shared_dataset_ref' in cfg and distinct_recording_window_packages,
@@ -76,7 +77,7 @@ def reserve(cfg, read_ref, *, anchor, environment, upstream, packages, quotas, g
                 cached = (lambda n,r:admissible(n,r,cached_only=True)) if hasattr(resolve,'cached') else None
                 reservation = mix_package(streams,cursors,quotas,admissible,cached,
                     debt=debt,anchor=anchor,scan_limit=cfg['scan_limit_per_scope'],used=used,
-                    excluded_recordings=excluded_recordings,notify=notify)
+                    excluded_recordings=excluded_recordings,notify=notify,first_error_width=first_error_width)
             else:
                 reservation = saved
                 check(reservation['anchor']==anchor and reservation['before']==cursors
@@ -89,8 +90,12 @@ def reserve(cfg, read_ref, *, anchor, environment, upstream, packages, quotas, g
                                       scan_limit=cfg['scan_limit_per_scope'], used=used,
                                       excluded_recordings=excluded_recordings)
         missing = {node for node, quota in quotas.items() if len(reservation['selected'][node]) != quota}
-        if dispatch is not None and sum(map(len,reservation['selected'].values()))==sum(quotas.values()):
-            missing.clear()
+        if dispatch is not None:
+            selected_count=sum(map(len,reservation['selected'].values()))
+            if selected_count==width:
+                missing.clear()
+            elif first_error_width:
+                missing=set(quotas)
         if missing:
             deficits = []
             for node in sorted(missing):
@@ -102,9 +107,10 @@ def reserve(cfg, read_ref, *, anchor, environment, upstream, packages, quotas, g
                     reason = 'scan limit reached'
                 count = len(reservation['selected'][node])
                 evidence = dict(sorted(reservation['counts'][node].items()))
-                deficits.append(f'{node} {count}/{quotas[node]} ({reason}, {evidence})')
+                target='' if first_error_width else f'/{quotas[node]}'
+                deficits.append(f'{node} {count}{target} ({reason}, {evidence})')
             if dispatch:
-                deficits.insert(0,f"{sum(map(len,reservation['selected'].values()))}/{sum(quotas.values())} distinct ready")
+                deficits.insert(0,f"{sum(map(len,reservation['selected'].values()))}/{width} distinct ready")
             message = f"TRAIN package {ordinal + 1}/{packages} incomplete: {'; '.join(deficits)}"
             if missing <= reservation['held'].keys() or dispatch is not None and reservation['held']:
                 raise UnresolvedTrainRoute(message)

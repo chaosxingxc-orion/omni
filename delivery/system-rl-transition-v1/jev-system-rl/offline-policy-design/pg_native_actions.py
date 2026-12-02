@@ -159,7 +159,7 @@ def verify_d(runtime, packet, texts, gold, scorer, *, gold_intent):
     return verified
 
 
-def local_events(session, packet, annotation, config, limit):
+def local_events(session, packet, annotation, config, limit, *, observed_text=None):
     """Read gold only after rendering the packet; require distinct utilities."""
     from cohort_capture import labels_for
     node=packet['stage']
@@ -172,6 +172,8 @@ def local_events(session, packet, annotation, config, limit):
     texts=candidate_texts(packet,labels,limit)
     if not texts:
         return 'unreachable',None
+    if observed_text and observed_text not in texts:
+        texts=[texts[0],observed_text,*texts[1:]][:limit]
     events=[]
     for text in texts:
         checked,output=parse_local(session,packet,text)
