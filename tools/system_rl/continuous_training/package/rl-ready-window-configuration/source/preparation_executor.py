@@ -40,6 +40,88 @@ class Executor:
         self.contract=session.read(self.spec['handoff_contract']);self.index=session.read(self.spec['projection_index'])
         self.stats=dict(index_loads=1,shard_loads=0,model_launches=0,audio_materializations=0)
 
+    def official_shard(self, sample):
+        """Resolve current TRAIN through the original raw producer, including legacy holds."""
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        from types import SimpleNamespace
+        from raw_producer import task_for, online_reference
+        from content import jsonl
+        from common import fingerprint
+
+        spec = self.spec['official_train_audio_roots']
+        directory = Path(spec[sample['domain']])
+        filename = sample['recording_file']
+        require(Path(filename).name == filename and directory == directory.resolve()
+                and directory.is_absolute(), 'invalid official audio locator')
+        consume = self.original_consume()
+        assets = self.session.spec['asset_files']['references']['ref']
+        path = Path(assets['path'])
+        width=self.spec.get('official_train_encoder_batch',1)
+        require(type(width) is int and width>0, 'invalid official encoder batch')
+        local = self.root / ('recording-members-' + assets['sha256'] + '-' + str(width) + '.sqlite')
+        with closing(sqlite3.connect(local, timeout=120)) as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('CREATE TABLE IF NOT EXISTS population (source TEXT, fingerprint TEXT)')
+            fp = json.dumps(fingerprint(path))
+            ready = db.execute('SELECT source,fingerprint FROM population').fetchone()
+            if ready != (assets['sha256'], fp):
+                db.execute('CREATE TABLE IF NOT EXISTS recording_members (task TEXT, reference TEXT PRIMARY KEY, value TEXT)')
+                db.execute('CREATE INDEX IF NOT EXISTS members_by_task ON recording_members(task)')
+                db.execute('DELETE FROM recording_members')
+                digestor = hashlib.sha256()
+                with path.open('rb') as inp:
+                    for line in inp:
+                        digestor.update(line)
+                        row = json.loads(line)
+                        key = consume.io.digest(consume.recording_identity(row))
+                        db.execute('INSERT INTO recording_members VALUES (?,?,?)',
+                                   (key, row['reference_id'], line.decode()))
+                require(digestor.hexdigest() == assets['sha256'] and fp == json.dumps(fingerprint(path)),
+                        'official task membership source changed')
+                db.execute('CREATE TABLE IF NOT EXISTS batches (task TEXT PRIMARY KEY, batch INTEGER, reference TEXT)')
+                db.execute('DELETE FROM batches')
+                db.execute('INSERT INTO batches SELECT task,(ROW_NUMBER() OVER (ORDER BY MIN(rowid))-1)/?,MIN(reference) '
+                           'FROM recording_members GROUP BY task',(width,))
+                db.execute('CREATE INDEX IF NOT EXISTS batch_members ON batches(batch)')
+                db.execute('DELETE FROM population')
+                db.execute('INSERT INTO population VALUES (?,?)', (assets['sha256'], fp))
+            db.commit()
+            context = SimpleNamespace(executor=lambda: self, index=self.session.index,
+                                      recording_db=db, spec=self.session.spec)
+            task = task_for(dict(sample, audio_path=str(directory/filename)), context)
+            members = {r['reference_id']:r for r in task['reference_bindings']}
+            rid = sample['reference_id']
+            require(rid in members and all(members[rid][k] == sample[k] for k in
+                    ('source_id','source_record_sha256')) and task['recording_file']==filename and
+                    task['domain']==sample['domain'], 'official recording and encoder task differ')
+            key = task['task_id']
+            self.byref[rid] = task
+            tasks=[task]
+            if width>1:
+                group,=db.execute('SELECT batch FROM batches WHERE task=?',(key,)).fetchone()
+                key=digest(canonical([assets['sha256'],width,group,spec]))
+                if key not in self.shards:
+                    tasks=[]
+                    context.audio_roots={domain:Path(p) for domain,p in spec.items()}
+                    for payload, in db.execute('SELECT m.value FROM batches b JOIN recording_members m '
+                                               'ON m.reference=b.reference WHERE b.batch=? ORDER BY m.rowid',(group,)):
+                        member=online_reference(json.loads(payload),context)
+                        require(Path(member['recording_file']).name==member['recording_file'] and
+                                Path(member['audio_path']).resolve().parent==context.audio_roots[member['domain']],
+                                'encoder batch audio outside official directory')
+                        tasks.append(task_for(member,context))
+                    require(task in tasks and 0<len(tasks)<=width,'incomplete official encoder batch')
+        if key not in self.shards:
+            root = self.root / key
+            mkdir(root)
+            bindings={t['task_id']:consume.bind_audio(t) for t in tasks}
+            self.shards[key] = dict(tasks=tasks, bindings=bindings, root=root,
+                                    row=dict(tasks=jsonl(root/'tasks.jsonl',tasks),
+                                             bindings=jsonl(root/'bindings.jsonl',list(bindings.values()))))
+        return self.shards[key]
+
     def shard(self,sample):
         with self.lock:
             selected=getattr(self,'selected_task_bindings',{}).get(sample['reference_id'])
@@ -63,6 +145,9 @@ class Executor:
                 require(sample['reference_id'] in task['reference_ids'] and sample['audio_path']==bound['audio_path'],'CONFIGURED_TASK_SAMPLE_IDENTITY')
                 self.byref[sample['reference_id']]=task
                 return dict(tasks=[task],bindings={task['task_id']:bound},root=self.root/digest(task['task_id'].encode()),row={})
+        if 'official_train_audio_roots' in self.spec:
+            with self.lock:
+                return self.official_shard(sample)
         proof=self.session.collection.resolver.proof(sample['reference_id'])
         n=int(digest(canonical(proof['source_component']))[:16],16)%64
         key=sample['domain']+'/part-'+str(n).zfill(3)+'.private.jsonl'
@@ -95,7 +180,20 @@ class Executor:
         shard=self.shard(sample);out=shard['root'];mkdir(out)
         if 'plan' in shard:return shard
         consume=self.original_consume();hist=self.session.read(self.contract['historical_encoding'])
-        cfg=consume.export_encoder_config(shard['tasks'],shard['bindings'],self.contract,hist,
+        # Projection receipts can originate on a different Ceph client. Reuse
+        # the audio materializer's byte verification before rebinding st_dev
+        # for the original encoder; leave the source receipt untouched.
+        from common import fingerprint
+        bindings = dict(shard['bindings'])
+        for task in shard['tasks']:
+            if task['existing_same_recording_vector']:
+                continue
+            key = task['task_id']
+            bound = bindings[key]
+            if fingerprint(bound['audio_path']) != bound['audio_stat']:
+                verification = verified_audio_source(bound)
+                bindings[key] = dict(bound, audio_stat=verification['local_stat'])
+        cfg=consume.export_encoder_config(shard['tasks'],bindings,self.contract,hist,
             model_path=self.spec['model_path'],probe_base=self.spec['probe_base'])
         config=save(out/'execution/encoding-config.private.json',cfg)
         runtime=self.session.read(self.spec['runtime_template'])
@@ -257,7 +355,10 @@ class Executor:
             self.pmaterializer=module(BASE/'p-supply-materializer/materialize.py','integration_preparation_materializer').Materializer(self.spec['p_materializer_config']['path'])
         import numpy as np
         m=self.pmaterializer;r=self.repair
-        require(r.permanent==m.frozen['permanent_labels']==s.renderer.permanent and not set(event['actual_returned_ranked_intent_ids']) & set(r.permanent),
+        permanent=r.cfg['policy']['permanent_fixed_only']
+        require(isinstance(permanent,list) and permanent and len(set(permanent))==len(permanent)
+                and permanent==m.frozen['permanent_labels']==s.renderer.cfg['policy']['permanent_fixed_only']
+                and not set(event['actual_returned_ranked_intent_ids']) & set(permanent),
                 'P_PERMANENT_KNOWLEDGE_POLICY_MISMATCH')
         # This is input assembly only. Original legal-source status, field-view,
         # rank kernel and renderer remain the sole business implementations.
@@ -286,7 +387,7 @@ class Executor:
                 uid=str(selection['utterance_id']);text=m.support[uid];require(digest(text.encode())==selection['text_sha256'],'P_ORIGINAL_SUPPORT_HASH')
                 fewshots[label]=dict(text=text,provenance=dict(selection=audit[label],support_text_ref=m.support_refs[uid],source_record=m.registry['train_real:'+uid]))
             else:fewshots[label]=None
-        cards={l:r.view(l,base) for l in labels+r.permanent}
+        cards={l:r.view(l,base) for l in labels+permanent}
         gaps=[l for l,v in cards.items() if v['provenance'].get('gaps')];require(not gaps,'P_FIELD_SUPPORT_UNAVAILABLE: '+','.join(gaps))
         value=dict(reference_id=sample['reference_id'],status='complete_offline_text_supply',gaps=[],supply=dict(dynamic_labels=labels,cards=cards,fewshots=fewshots),fewshot_audit=audit,
             identity=dict(source_id=sample['source_id'],domain=sample['domain'],component_id=component),current_qualification=False,dispatch_allowed=False)

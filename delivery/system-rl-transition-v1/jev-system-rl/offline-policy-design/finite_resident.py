@@ -11,7 +11,7 @@ from reward_kernel import check
 from stream_cursor import StreamCursor
 
 MEMBERS=('local_diagnostic.py','finite_initial.py','finite_transition.py','finite_resident.py','finite_actor.py','finite_groups.py','package_flow.py','package_inputs.py','pg_paths.py',
-         'reward_kernel.py','stream_cursor.py','events.py')
+         'reward_kernel.py','recording_dispatch.py','stream_cursor.py','events.py')
 NATIVE_MEMBERS=('actor_arithmetic.py','bounded_actor_step.py','policy_identity.py','lora_row_precision.py',
                 'retained_attention_candidate.py','retained_expert_candidate.py','retained_router_candidate.py',
                 'retained_kv_candidate.py','BASE-ASSETS.json')

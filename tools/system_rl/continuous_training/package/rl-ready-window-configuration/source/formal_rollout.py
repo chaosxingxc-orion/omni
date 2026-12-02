@@ -769,6 +769,8 @@ def capture(config, request_ref, request, root, *, prepare_only=False):
                     source.get('rollout_scope') == 'system' and not source['native']['enabled'],
                     'independent TRAIN route evidence requires the configured workflow')
             source['capture']['native_workflow_ref'] = spec['native_workflow_ref']
+            if 'train_demand' in spec:
+                source['capture']['train_demand'] = spec['train_demand']
     if boundary_scope=='system':
         require(dag_evidence and source['capture'].get('native_workflow_ref')
                 and source['capture'].get('dispatch_unit')=='workflow_batch',
@@ -1346,6 +1348,22 @@ def produce(iteration_path, experiment_path, site, *, prepare_only=False):
             if requires_dag:
                 spec.update(native_route_evidence=True, dispatch_unit='workflow_batch',
                             native_workflow_ref=experiment['native_workflow_ref'])
+            if route_only and plan.get('supply')=='teacher_forced':
+                from recording_dispatch import dispatch_settings, feedback_path
+                from curriculum import sampling_phase
+                from stream_cursor import package_schedule
+                queue_settings=read(plan['settings_ref'])
+                packaging=queue_settings['packaging']
+                dispatch=dispatch_settings(packaging)
+                if dispatch:
+                    _,_,_,width=package_schedule(queue_settings,plan['actor_geometry']['world'],direct_pg=True)
+                    targets=packaging.get('recordings_per_node_per_package')
+                    if targets is None:
+                        step=(read(plan['boundary_checkpoint_ref'])['clock']['successful_optimizer_steps']
+                              if 'previous_generation_ref' in plan else 0)
+                        _,targets=sampling_phase(packaging['sampling_curriculum'],step,width)
+                    spec['train_demand']=dict(path=str(feedback_path(plan)),anchor=plan['policy_ref']['sha256'],
+                        targets=targets,**dispatch)
             spec['overlap_fresh_preparation']=False
             if d_contract is not None:
                 spec['native_d_output_contract'] = d_contract

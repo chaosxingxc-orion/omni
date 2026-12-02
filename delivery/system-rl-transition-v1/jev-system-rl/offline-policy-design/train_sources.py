@@ -63,6 +63,16 @@ class TaskTrainSources:
         check(len(all_shards) == len(set(all_shards)), 'TRAIN scopes share an input shard')
         self.cached = {}
 
+    @classmethod
+    def from_config(cls, cfg, read):
+        if 'shared_dataset_ref' not in cfg:
+            return cls(cfg['sources'], read)
+        check('sources' not in cfg, 'configure one official TRAIN dataset')
+        nodes = cfg['cursor_scopes']
+        check(isinstance(nodes, list) and nodes and len(set(nodes)) == len(nodes)
+              and set(nodes) <= set(SCOPES), 'invalid independent TRAIN scopes')
+        return SharedTrainSources(cfg['shared_dataset_ref'], nodes, read)
+
     def initial(self):
         return {node: dict(source=ref['sha256'], shard=0, offset=0) for node, ref in self.refs.items()}
 
@@ -157,3 +167,110 @@ class TaskTrainSources:
                     quotas=quotas, selected=accepted, counts={n: dict(c) for n, c in counts.items()},
                     exhausted={n: self.end(n, after[n]) for n in quotas}, held=held)
         return dict(body, digest=identity(body))
+
+class SharedTrainSources(TaskTrainSources):
+    """One immutable population. Each producer owns its position and deferred rows."""
+
+    def __init__(self, ref, nodes, read):
+        self.read = read
+        self.dataset = read(ref)
+        self.refs = dict.fromkeys(nodes, ref)
+        ds = self.dataset
+        shards = ds['shards']
+        check(ds['schema'] == 'omni-shared-official-train-v1' and ds['split'] == 'TRAIN'
+              and shards and all(type(s['count']) is int and s['count'] > 0 for s in shards)
+              and len({s['ref']['sha256'] for s in shards}) == len(shards)
+              and sum(s['count'] for s in shards) == ds['recordings'], 'invalid shared TRAIN inventory')
+        self.docs = dict.fromkeys(nodes, ds)
+        self.cached = {}
+
+    def initial(self):
+        return {n: dict(v, scope=n, deferred=[]) for n,v in super().initial().items()}
+
+    def _validate(self, node, cursor):
+        check(set(cursor) == {'source','scope','shard','offset','deferred'} and cursor['scope'] == node,
+              'wrong shared TRAIN cursor owner')
+        pos = super()._validate(node, {k:cursor[k] for k in ('source','shard','offset')})
+        pending = cursor['deferred']
+        check(isinstance(pending,list) and all(isinstance(p,list) and len(p)==2
+              and all(type(i) is int for i in p) and 0 <= p[0] < len(self.dataset['shards'])
+              and 0 <= p[1] < self.dataset['shards'][p[0]]['count'] and tuple(p)<pos for p in pending)
+              and len(set(map(tuple,pending)))==len(pending), 'invalid deferred TRAIN rows')
+        return pos
+
+    def end(self,node,cursor):
+        return self._validate(node,cursor)[0]==len(self.dataset['shards']) and not cursor['deferred']
+
+    def item(self,node,i,j):
+        shard = self.dataset['shards'][i]
+        if i not in self.cached:
+            doc = self.read(shard['ref'])
+            check(doc['schema']=='omni-shared-train-shard-v1' and doc['split']=='TRAIN'
+                  and len(doc['rows'])==shard['count'], 'wrong shared TRAIN shard')
+            self.cached[i]=doc['rows']
+        sample=self.cached[i][j]
+        check(sample['split']=='TRAIN' and sample['reference_id'] and sample['sample_id'], 'invalid TRAIN row')
+        return dict(split='TRAIN',scope=node,recording=sample['sample_id'],sample=sample,
+                    input_ref=shard['ref'],row_index=j,business_ref=self.dataset['business_ref'])
+
+    def reserve(self,cursors,quotas,adjudicate,*,anchor,scan_limit,used=(),excluded_recordings=None, cached_only=False):
+        check(set(cursors)==set(self.refs) and quotas and set(quotas)<=set(cursors)
+              and all(type(x) is int and x>0 for x in quotas.values())
+              and type(scan_limit) is int and scan_limit>=0 and anchor, 'invalid shared TRAIN reservation')
+        after={n:dict(c,deferred=list(c['deferred'])) for n,c in cursors.items()}
+        seen=set(used); excluded=set(excluded_recordings or ())
+        distinct=excluded_recordings is not None
+        selected={};counts={};held={}
+        for n,c in after.items():
+            self._validate(n,c)
+        for n in SCOPES:
+            if n not in quotas:continue
+            c=after[n]
+            chosen=selected[n]=[]; count=Counter();counts[n]=count
+            # Inspect carried rows once per reservation. A collision is a packing
+            # decision only: commit its position with this producer, not as consumed.
+            queue=list(c['deferred']); c['deferred']=[]
+            scanned=0
+            while len(chosen)<quotas[n]:
+                pending=bool(queue)
+                if pending:i,j=queue.pop(0)
+                else:
+                    i,j=c['shard'],c['offset']
+                    if i==len(self.dataset['shards']) or scanned>=scan_limit:break
+                    scanned+=1
+                row=self.item(n,i,j); rid=row['sample']['reference_id']
+                if distinct and rid in excluded:
+                    c['deferred'].append([i,j]);status='deferred_recording'
+                else:
+                    key=n,row['recording']
+                    check(key not in seen,'duplicate recording in official TRAIN scope')
+                    v=adjudicate(n,row)
+                    if cached_only and v is None:
+                        c['deferred'].append([i,j])
+                        if not pending:
+                            if j+1==self.dataset['shards'][i]['count']:c.update(shard=i+1,offset=0)
+                            else:c['offset']=j+1
+                        continue
+                    status=v['disposition']
+                    check(v['scope']==n and v['recording']==key[1] and v['anchor']==anchor
+                          and status in DISPOSITIONS and v['evidence_ref'], 'wrong task adjudication')
+                    if status=='unresolved':
+                        held[n]=v['evidence_ref'];count[status]+=1
+                        if pending:c['deferred'].append([i,j])
+                        break
+                    if status=='admitted':
+                        check(v['official_recording']==rid, 'task candidate for different official recording')
+                        chosen.append(dict(recording=key[1],source=c['source'],
+                                      offset=dict(scope=n,shard=i,offset=j,source=c['source']),
+                                      input_ref=row['input_ref'],evidence_ref=v['evidence_ref']))
+                        seen.add(key)
+                        if distinct:excluded.add(rid)
+                count[status]+=1
+                if not pending:
+                    if j+1==self.dataset['shards'][i]['count']:c.update(shard=i+1,offset=0)
+                    else:c['offset']=j+1
+            c['deferred'].extend(queue)
+        body=dict(schema='omni-task-train-reservation-v1',anchor=anchor,before=cursors,after=after,
+                  quotas=quotas,selected=selected,counts={n:dict(c) for n,c in counts.items()},
+                  exhausted={n:self.end(n,after[n]) for n in quotas},held=held)
+        return dict(body,digest=identity(body))

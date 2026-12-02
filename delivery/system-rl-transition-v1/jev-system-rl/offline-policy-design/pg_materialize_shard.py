@@ -135,6 +135,58 @@ def build(cfg, root, *, read=pinned, pin=release_ref):
         return build_bound(cfg,root,bound,read=read,pin=pin)
 
 
+def seal_shared_dataset(cfg, root, *, read=pinned, pin=release_ref):
+    """Seal the ordered official population once; no per-node selections or outcomes."""
+    import hashlib
+    import json
+    from official import sources
+
+    root = Path(root)
+    require_local(root, cfg['storage_budget_bytes'])
+    size = cfg['rows_per_shard']
+    check(type(size) is int and size > 0, 'invalid shared TRAIN shard size')
+    business = cfg['business_ref']
+    check(not read(business).get('synthetic'), 'fixture business source')
+    rows, shards, seen, ids = [], [], set(), set()
+
+    def flush():
+        shard = dict(schema='omni-shared-train-shard-v1', split='TRAIN', rows=rows)
+        path = root/'shared-shards'/(identity(shard)+'.json')
+        put(path, shard)
+        shards.append(dict(ref=pin(path), count=len(rows)))
+        rows.clear()
+
+    with sources(dict(capture=dict(official_source_config_ref=cfg['official_source_config_ref']))) as (bound,_):
+        for domain, spec in sorted(bound.domains.items()):
+            index = spec['index_ref']
+            digest = hashlib.sha256()
+            count = 0
+            with Path(index['path']).open('rb') as stream:
+                for line in stream:
+                    digest.update(line)
+                    rec = json.loads(line)
+                    rid = rec['reference_id']
+                    sid = 'slurp:train:'+str(rec['utterance_id']).zfill(6)+':'+Path(rec['recording_file']).stem
+                    check(rec['domain']==domain and rid and rid not in seen and sid not in ids,
+                          'duplicate or foreign official TRAIN recording')
+                    seen.add(rid)
+                    ids.add(sid)
+                    count += 1
+                    rows.append(dict(split='TRAIN',sample_id=sid,**{k:rec[k] for k in
+                                     ('domain','reference_id','source_id','source_record_sha256','recording_file')}))
+                    if len(rows)==size:
+                        flush()
+            check(digest.hexdigest()==index['sha256'] and count==spec['spec']['recording_refs'],
+                  'shared TRAIN inventory changed or incomplete')
+    if rows:
+        flush()
+    doc = dict(schema='omni-shared-official-train-v1',split='TRAIN',shards=shards,
+               recordings=len(seen),business_ref=business,official_source_config_ref=cfg['official_source_config_ref'])
+    path=root/'shared-datasets'/(identity(doc)+'.json')
+    put(path,doc)
+    return pin(path)
+
+
 def seal_source(cfg, root, *, read=pinned, pin=release_ref):
     """Publish each task's inputs for the original controller to reserve by cursor."""
     check(cfg['schema']=='omni-native-pg-source-job-v1', 'invalid task TRAIN source job')
@@ -304,7 +356,7 @@ def materializer(cfg, root, bound, *, read, pin):
 
 
 @contextmanager
-def native_imports():
+def native_imports(*, shared_train=False):
     from cohort_capture import business_scope
     from cohort_io import BASE, imports, load
     from dependencies import HERE
@@ -312,8 +364,18 @@ def native_imports():
     # The bare historical Session used a narrower source policy.
     with business_scope(), imports([BASE/'evaluation-dataset-release']):
         load(HERE/'asset_index.py','asset_index')
-        load(HERE/'business_recording.py','business')
-        yield
+        # The search path also contains the historical executor. Bind the
+        # release member explicitly, like the asset index and Session.
+        import sys
+        old=sys.modules.get('preparation_executor')
+        try:
+            if shared_train:
+                load(HERE/'preparation_executor.py','preparation_executor')
+            load(HERE/'business_recording.py','business')
+            yield
+        finally:
+            if old is None:sys.modules.pop('preparation_executor',None)
+            else:sys.modules['preparation_executor']=old
 
 
 @contextmanager
@@ -333,7 +395,7 @@ def generation_materializers(plan, *, read=pinned, pin=release_ref):
     with ExitStack() as contexts:
         bound,_=contexts.enter_context(sources(dict(capture={
             'official_source_config_ref':job['official_source_config_ref']})))
-        contexts.enter_context(native_imports())
+        contexts.enter_context(native_imports(shared_train='shared_dataset_ref' in plan['task_train']))
         scorer_cache={}
         workers={}
         for scope,config in job['scopes'].items():
@@ -343,6 +405,9 @@ def generation_materializers(plan, *, read=pinned, pin=release_ref):
                      schema='omni-native-pg-shard-job-v1',scope=scope,
                      storage_budget_bytes=job['storage_budget_bytes'],processor_path=job['processor_path'],
                      candidate_profile_ref=job['candidate_profile_ref'])
+            if 'shared_dataset_ref' in plan['task_train']:
+                cfg['official_train_audio_roots'] = job['official_train_audio_roots']
+                cfg['official_train_encoder_batch'] = job.get('official_train_encoder_batch',1)
             cfg.update({key:plan[key] for key in ('profile_ref','environment_ref','upstream_ref','native_verifier_ref')})
             if scope in ('D','system'):
                 cfg.update({k:job[k] for k in ('official_scorer_assets_ref','official_scorer_workspace')})
@@ -365,20 +430,31 @@ def generation_materializers(plan, *, read=pinned, pin=release_ref):
             if scope in ('D','system'):
                 official_scorer(cfg,root,scorer_cache)
 
-        def resolve(scope,row,raw):
+        def resolve(scope,row,raw,*,cached_only=False):
             cfg,routes,lookup=workers[scope]
-            check(raw['recording']==row['recording'] and raw['scope']==scope
-                  and set(raw)=={'schema','recording','scope','sample_ref','business_ref'},
-                  'stable TRAIN material locator differs from its cursor')
-            sample=read(raw['sample_ref'])
+            if raw.get('schema') == 'omni-shared-train-row-v1':
+                check(raw == dict(schema='omni-shared-train-row-v1', **row) and row['scope']==scope,
+                      'shared TRAIN locator differs from cursor')
+                sample=row['sample']
+            else:
+                check(raw['recording']==row['recording'] and raw['scope']==scope
+                      and set(raw)=={'schema','recording','scope','sample_ref','business_ref'},
+                      'stable TRAIN material locator differs from its cursor')
+                sample=read(raw['sample_ref'])
             check(sample['sample_id']==row['recording'], 'stable TRAIN sample differs from its locator')
             witness=lookup(sample) if lookup is not None else routes.get(row['recording'],[])
-            key=identity([row['input_ref'],witness,{k:cfg[k]['sha256'] for k in
-                         ('profile_ref','candidate_profile_ref','environment_ref','upstream_ref','native_verifier_ref')},
-                         cfg.get('official_scorer_assets_ref')])
+            locator = [row['input_ref'],row['row_index'],raw['business_ref']] if 'row_index' in row else row['input_ref']
+            inputs=[locator,witness,{k:cfg[k]['sha256'] for k in
+                    ('profile_ref','candidate_profile_ref','environment_ref','upstream_ref','native_verifier_ref')},
+                    cfg.get('official_scorer_assets_ref')]
+            if 'official_train_audio_roots' in cfg:
+                inputs.append(cfg['official_train_audio_roots'])
+            key=identity(inputs)
             cache=root/'resolved'/scope/(key+'.json')
             if cache.is_file():
                 return read(pin(cache))['index_ref']
+            if cached_only:
+                return None
             if scope not in materializers:
                 materializers[scope]=_materializer(cfg,root,bound,read=read,pin=pin,scorer_cache=scorer_cache)
             index=materializers[scope](dict(raw,native_parent_witness_refs=witness),sample)
@@ -387,6 +463,7 @@ def generation_materializers(plan, *, read=pinned, pin=release_ref):
             return index
 
         materializers={}
+        resolve.cached = lambda scope,row,raw: resolve(scope,row,raw,cached_only=True)
         yield resolve
 
 
@@ -521,6 +598,9 @@ def _materializer(cfg, root, bound, *, read, pin, scorer_cache=None):
             if 'schema' not in reuse:
                 reuse=read(reuse)
             doc=dict(doc,index_reuse=dict(reuse,root=str(root/'index-reuse')))
+            if original is None and 'official_train_audio_roots' in cfg:
+                doc=dict(doc,encoder=dict(doc['encoder'],official_train_audio_roots=cfg['official_train_audio_roots'],
+                                          official_train_encoder_batch=cfg['official_train_encoder_batch']))
             # Archive descriptors may name a writer's original cache. Reuse
             # only its immutable inputs, with mutable indexes in this hot root.
             local=run_root/'BUSINESS.json'
@@ -660,7 +740,9 @@ if __name__=='__main__':
     p.add_argument('--site',type=Path,required=True)
     a=p.parse_args()
     c,_=load_config(a.job,a.site)
-    if c['schema']=='omni-native-pg-source-job-v1':
+    if c['schema']=='omni-shared-official-train-job-v1':
+        print(seal_shared_dataset(c,c['output_root']))
+    elif c['schema']=='omni-native-pg-source-job-v1':
         print(seal_source(c,c['output_root']))
     elif c['schema']=='omni-native-pg-roster-job-v1':
         print(seal_roster(c,c['output_root']))

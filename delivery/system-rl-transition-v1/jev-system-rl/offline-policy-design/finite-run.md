@@ -95,3 +95,9 @@ system 的 S2、D 输入取决于上游实际输出。原入口按同一配置�
 跨机独立归档在 `ARCHIVE_ROLE_BINDINGS.reader_uid` 和 `TRAINER_BINDINGS.reader_uid` 配置训练容器的同一数字 UID。登记前校对两处配置，175 staging 和 launcher 校对实际 UID。已封存运行遇到权限遗漏时，可由原独立归档角色使用 `--reconcile-reader-uid` 补授本代的只读权限，原封存配置与轨迹内容保留。只有确认消费者在首包读取时退出、未消费包也未更新优化器，原 launcher 才能使用 `--resume-initial-read` 在原 guard 下接续同一容器。
 
 评分接续使用原实验和站点文件：`prepare_finite_kit.py --experiment EXPERIMENT.json --site SITE.json --role anchor_scorer --anchor-retry RETRY.json`。私有重试配置 `schema=finite-anchor-retry-v1`，指定新的 `destination` 和与原部署同级的 `bundle`。只准备和复用已发布的 kit；启动时由原 guard 校对退出状态、镜像、登记、输入和零评分凭证。评分转运优先用原已发布槽；缺失时才沿 claim 查合规后继。正式采用门仍独立核对业务结果及双 TP4 实际权重。
+
+启用 `packaging.ready_dispatch` 后，`recordings_per_node_per_package` 或当前课程阶段给出跨包目标。以 8P+8S1 为例，P 有 7 条、S1 有 9 条就登记完整的 16 条，欠 P 的 1 条带入下一包。同一录音的多个 fold 共占一个录音位置。跨策略边界仅在阶段与目标一致时继承欠额，新包使用新锚登记和评分。省略 `ready_dispatch` 的旧配置按逐包固定配额运行。
+
+`lookahead_packages` 指定预计供给的包数，`feedback_interval_seconds` 控制各实例读取缺口的频率。生产者优先查当前依赖下的已封存材料，只有就绪录音不足时才制作缺少的材料。每个已预约满包按序号保存，重试从持久游标和选定证据恢复。openJiuwen 把依赖满足的节点请求交给原传输，每个实例按缺口、入选率和本实例在途的不同录音调整排队顺序。实例复用同一份生产反馈，并各自遵守已授予的并发上限。请求总量仍取决于输入和 DAG。
+
+当前消费者在整代名册登记后读取 READY 包。示例每代两个包，恰好组成一次更新。若将一次策略发布配置为多次更新，首步仍要等待本代名册登记完成。新调度的实卡吞吐及等待时长待下一次正式实验测量。

@@ -42,6 +42,10 @@ class StreamCursor:
               and (self.size==self.release or tail and self.size<self.release),'invalid package/release cadence')
         self.recordings_per_package = per_package if fixed else None
         self.recordings_per_step = None
+        from recording_dispatch import dispatch_settings, validate_mix
+        dispatch=dispatch_settings(settings['packaging'])
+        check((dispatch is not None)==('recording_mix' in flow.g) and (dispatch is None or fixed),
+              'generation recording dispatch differs from settings')
         if fixed:
             check(self.size%self.packages_per_step==0,
                   'fixed recording batches require complete direct PG macro batches')
@@ -49,10 +53,22 @@ class StreamCursor:
             refs=flow.g['official_recording_refs']
             quotas = settings['packaging'].get('recordings_per_node_per_package',
                                               flow.g.get('recordings_per_node_per_package'))
+            if dispatch:
+                mixes=flow.g['recording_mix']
+                debt=dict(flow.g['recording_debt_before'])
+                check(quotas==flow.g['recording_targets'] and set(quotas)==set(debt)
+                      and all(type(v) is int for v in debt.values())
+                      and (flow.g.get('predecessor') or not any(debt.values()))
+                      and sum(debt.values())==0 and len(mixes)==self.size,
+                      'mixed generation differs from registered targets')
             for start in range(0,self.size,self.packages_per_step):
                 seen=set()
-                for slot in flow.g['slots'][start:start+self.packages_per_step]:
-                    if quotas is not None:
+                for ordinal,slot in enumerate(flow.g['slots'][start:start+self.packages_per_step],start):
+                    if dispatch:
+                        validate_mix(slot,quotas,mixes[ordinal])
+                        for node in quotas:
+                            debt[node]+=quotas[node]-mixes[ordinal][node]
+                    elif quotas is not None:
                         scoped = {(m['node'], m['recording']) for m in slot}
                         check(Counter(node for node, _ in scoped) == quotas and len(scoped) == per_package,
                               'fixed recording package differs from the configured node quotas')
@@ -63,6 +79,8 @@ class StreamCursor:
                           and len(samples)==len(official)==per_package and not seen&official,
                           'fixed macro batch has duplicate or missing official TRAIN recordings')
                     seen.update(official)
+            if dispatch:
+                check(debt==flow.g['recording_debt_after'],'mixed generation debt differs from contents')
         parent=flow.g.get('predecessor')
         self.offset=0 if parent is None else parent['successful_optimizer_steps']
         self.first=0 if parent is None else parent['next_sequence']

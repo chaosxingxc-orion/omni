@@ -135,7 +135,7 @@ def capture_admissions(c, prepared, *, read=pinned, pin=None, boot=None, output=
     return out
 
 
-def plan(c,read=pinned,*,reserved=None,lora_arithmetic=None):
+def plan(c,read=pinned,*,reserved=None,lora_arithmetic=None, persist_mix=False, demand_reader=None):
     check(c['schema']=='finite-capture-plan-v1','unknown producer plan')
     pg=c.get('supply')=='teacher_forced'
     if not pg and reserved is None:
@@ -161,6 +161,10 @@ def plan(c,read=pinned,*,reserved=None,lora_arithmetic=None):
         check(pg, 'shared LoRA arithmetic requires direct PG')
         check_rollout_lora_arithmetic(c, lora_arithmetic, read)
     packaging=settings['packaging']
+    from recording_dispatch import dispatch_settings, feedback_path, send_feedback
+    dispatch=dispatch_settings(packaging)
+    check(dispatch is None or pg and 'recording_micro_batch_size' in settings['consume'],
+          'ready dispatch requires fixed recording direct PG')
     upstream_mode=packaging.get('upstream_policy','frozen_within_phase')
     check(upstream_mode in ('frozen_within_phase','follow_applied_policy')
           and (upstream_mode!='follow_applied_policy' or pg), 'invalid upstream policy mode')
@@ -199,10 +203,11 @@ def plan(c,read=pinned,*,reserved=None,lora_arithmetic=None):
         required_scopes = set(c['nodes'])
         for phase in packaging.get('sampling_curriculum', {}).get('phases', []):
             required_scopes.update(n for n, weight in phase['sampling_weights'].items() if weight > 0)
-        check(required_scopes <= train['sources'].keys(),
+        source_nodes = set(train['cursor_scopes'] if 'shared_dataset_ref' in train else train['sources'])
+        check(required_scopes <= source_nodes,
               'configure an independent TRAIN source for every scheduled task')
         check(by_node and sum(by_node.values())==width
-              and set(by_node)<=set(train['sources']) and len({s['boot_id'] for s in sessions.values()})==1,
+              and set(by_node)<=source_nodes and len({s['boot_id'] for s in sessions.values()})==1,
               'direct PG requires task TRAIN sources and explicitly configured quotas')
         if 'previous_generation_ref' in c:
             prev=Flow(read(c['previous_generation_ref']))
@@ -213,11 +218,33 @@ def plan(c,read=pinned,*,reserved=None,lora_arithmetic=None):
         if train.get('native_materializer_ref') is not None:
             from pg_materialize_shard import generation_materializers
             materializers = generation_materializers(c,read=read)
+        debt=None
+        if dispatch and before is not None and prev.g.get('recording_targets')==by_node and prev.g.get('sampling_phase')==phase_id:
+            debt=prev.g.get('recording_debt_after')
+        feedback=journal=None
+        if persist_mix and dispatch:
+            path=feedback_path(c)
+            directory=path.parent/'mixed-reservations'/identity(c)
+            def journal(ordinal, value):
+                p=directory/('%08d.json'%ordinal)
+                check(p==p.resolve(), 'redirected mixed reservation')
+                return (read_file(p) if p.is_file() else None) if value is None else put(p,value)
+            previous_feedback=None
+            next_refresh=0
+            def feedback(value):
+                nonlocal previous_feedback,next_refresh
+                if time.monotonic()<next_refresh and any(value['demand'].values()):
+                    return
+                if value!=previous_feedback:
+                    send_feedback(path,value,authorize=demand_reader)
+                    previous_feedback=value
+                    next_refresh=time.monotonic()+dispatch['feedback_interval_seconds']
         with materializers as resolve:
             slots,bindings,reservations=reserve(train,read,anchor=c['policy_ref']['sha256'],
                 environment=c['environment_ref']['sha256'],upstream=c['upstream_ref']['sha256'],
                 packages=packages,quotas=by_node,geometry=geom,before=before,
-                resolve=resolve,distinct_recording_window_packages=packages_per_step if fixed_recordings else None)
+                resolve=resolve,distinct_recording_window_packages=packages_per_step if fixed_recordings else None,
+                dispatch=dispatch,debt=debt,feedback=feedback,journal=journal)
     else:
         slots=generation_slots(roster,width,bindings,recordings_by_node=by_node)
     g=dict(schema='finite-package-generation-v1',purpose='fresh_generation',generation=0,scope='mixed_node',
@@ -251,6 +278,10 @@ def plan(c,read=pinned,*,reserved=None,lora_arithmetic=None):
             native_verifier=c['native_verifier_ref']['sha256'],
             train_cursors_before=reservations[0]['before'],train_cursors_after=reservations[-1]['after'],
             train_reservations=identity(reservations))
+    if dispatch:
+        g.update(recording_targets=by_node,recording_debt_before=reservations[0]['debt_before'],
+                 recording_debt_after=reservations[-1]['debt_after'],
+                 recording_mix=[{n:len(rows) for n,rows in r['selected'].items()} for r in reservations])
     if phase_id is not None:
         g.update(sampling_phase=phase_id,recordings_per_node_per_package=by_node)
     if follow:
@@ -304,7 +335,9 @@ def resolve_pg_plan(config, placement, role, wait, *, lora_arithmetic=None):
     deadline = None
     while True:
         try:
-            return plan(config, lora_arithmetic=lora_arithmetic)
+            from package_read_access import reader_access
+            return plan(config, lora_arithmetic=lora_arithmetic, persist_mix=True,
+                        demand_reader=reader_access(role.get('reader_uid')))
         except UnresolvedTrainRoute as pending:
             if not wait:
                 raise

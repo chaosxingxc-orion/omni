@@ -18,7 +18,11 @@ def curriculum_phase(flow, settings, *, step):
           and flow.g['recordings_per_node_per_package'] == quotas,
           'generation roster differs from the configured successful-step curriculum')
     from collections import Counter
-    for slot in flow.g['slots']:
+    for i,slot in enumerate(flow.g['slots']):
+        if 'ready_dispatch' in settings['packaging']:
+            from recording_dispatch import validate_mix
+            validate_mix(slot,quotas,flow.g['recording_mix'][i])
+            continue
         actual = Counter(node for node, _ in {(state['node'], state['recording']) for state in slot})
         check(dict(actual) == quotas, 'generation package differs from the configured recording quotas')
     phase = next(row for row in schedule['phases'] if row['id'] == phase_id)
@@ -44,6 +48,11 @@ def advance(old, clock, old_contract, last_ref, msg, settings):
               and new.g['completion_tokens_by_node']==old.g['completion_tokens_by_node']
               and new.g.get('lora_arithmetic')==old.g.get('lora_arithmetic'),
               'direct PG successor changed TRAIN cursors or scoring law')
+    if 'recording_mix' in new.g:
+        same = (old.g.get('recording_targets')==new.g['recording_targets']
+                and old.g.get('sampling_phase')==new.g.get('sampling_phase'))
+        expected=old.g['recording_debt_after'] if same else dict.fromkeys(new.g['recording_targets'],0)
+        check(new.g['recording_debt_before']==expected,'mixed generation lost or invented sampling debt')
     phase = curriculum_phase(new, settings, step=clock['successful_optimizer_steps'])
     upstream_mode=settings['packaging'].get('upstream_policy','frozen_within_phase')
     check(upstream_mode in ('frozen_within_phase','follow_applied_policy')

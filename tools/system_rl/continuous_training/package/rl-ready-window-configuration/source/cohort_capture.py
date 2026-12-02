@@ -4,6 +4,7 @@ No caller callback. Disabled until explicit new capture configuration. Uncertain
 requests are reconciled by the existing journal; no generation retries/refills.
 """
 import base64
+import asyncio
 import copy
 import json
 import time
@@ -23,8 +24,15 @@ def request_once(transport,packet):
     return transport.submit(packet['request_id'],packet)
 
 
-def sample_packet(packet,profile,identity,protocol):
-    p=protocol.candidate(packet,profile,identity)
+def sample_packet(packet,profile,identity,protocol,completion_limits=None):
+    source = packet
+    if completion_limits is not None:
+        limit = completion_limits[packet['stage']]
+        if limit != packet['wire']['max_tokens']:
+            require(protocol.digest(packet['wire']) == packet['wire_sha256'], 'prepared wire SHA mismatch')
+            wire = dict(packet['wire'], max_tokens=limit)
+            source = dict(packet, wire=wire, wire_sha256=protocol.digest(wire))
+    p=protocol.candidate(source,profile,identity)
     # Original business parsers consume the same packet schema and actual wire.
     return dict(packet,wire=p['wire'],wire_sha256=p['wire_sha256'],request_id=p['request_id'],
                 fresh_capture_identity=identity,sampling_config_hash=p['sampling_config_hash'],original_packet=packet)
@@ -89,6 +97,43 @@ def normalized(packet,parsed,reply,assets):
     return online,out
 
 
+def observed_call(packet, reply, raw_response, parse, assets, annotation, *, activation=None,
+                  boundary=False):
+    """Preserve the model action, its probabilities, and the adapter that generated it."""
+    reply.update(request_id=packet['request_id'], wire_sha256=packet['wire_sha256'],
+                 response_sha256=reply['native_response_sha256'])
+    reply['receipt'] = dict(request_sha256=packet['wire_sha256'], response_sha256=reply['response_sha256'])
+    value = parse(packet, reply)
+    online, output = normalized(packet, value, reply, assets)
+    obj = json.loads(raw_response)
+    choice, = obj['choices']
+    tokens = choice.get('token_ids')
+    items = (choice.get('logprobs') or {}).get('content')
+    require(isinstance(tokens, list) and isinstance(items, list) and len(tokens) == len(items),
+            'observed sampled token/logprob coverage required')
+    require(all(x['token'] == 'token_id:'+str(t) and x['logprob'] is not None and x['logprob'] != -9999
+                for t, x in zip(tokens, items)), 'clamped/missing sampled probability: retain evidence, do not refill')
+    require(obj.get('model') == 'qwen3-omni-30b-a3b-instruct', 'actual model mismatch')
+    if not tokens:
+        output['terminal'] = 'model_length' if reply['finish_reason'] == 'length' else 'protocol_error'
+    item = dict(packet=packet, reply=reply, online=online, output=output, annotation=annotation,
+                parse_diagnostic={key:copy.deepcopy(value[key]) for key in
+                    ('status','reason','error','model_failure','provenance_status','provenance_audit_errors') if key in value},
+                token_ids=tokens, behavior_logprobs=[x['logprob'] for x in items],
+                prompt_token_ids=obj.get('prompt_token_ids'), raw_output=choice['message'].get('content') or '',
+                usage=obj.get('usage'), envelope=reply['native_envelope'], annotation_ref=annotation.get('source'))
+    if activation is not None:
+        require(obj.get('omni_sampling_activation') == activation, 'unexpected adapter in observed action')
+        item['sampling_activation'] = obj['omni_sampling_activation']
+    if boundary:
+        require(activation is not None, 'boundary requires a loaded adapter receipt')
+        # Preserve the business parser result at its point of consumption.
+        item['business_outcome'] = dict(status=value.get('status'), model_failure=value.get('model_failure') is True)
+        if packet['stage']=='D' and value.get('answer') is not None:
+            item['business_outcome']['answer'] = value['answer']
+    return value, item
+
+
 def selected_material(draw):
     from material import selected
     return selected(draw)[0]
@@ -128,15 +173,20 @@ def diagnostic_targets(config,packets):
 def lane_plan(plan, capture, routes):
     """Bind selected groups to the configured and authenticated TP4 instances."""
     lanes = capture['lanes']
-    width = (1, 2) if plan.get('sampled_window_ref') else (2,)
-    require(len(lanes) in width and len(lanes) == len(set(lanes)) and set(lanes) == set(routes),
+    route_only = capture.get('native_route_evidence') is True and capture.get('native_workflow_ref')
+    window = plan.get('sampled_window_ref') or plan.get('native_route_roster_ref')
+    width = (1, 2) if window else (2,)
+    dedicated = capture.get('dedicated_finite_lane')
+    require(len(lanes) in width and len(lanes) == len(set(lanes)) and
+            ((set(lanes) <= set(routes) if route_only else set(lanes) == set(routes))
+             if dedicated is None else lanes == [dedicated] and dedicated in routes),
             'configured physical lanes must match the authenticated routes')
     require(set(capture['lane_transports']) == set(lanes) and
             all(routes[name]['endpoint'] == capture['lane_transports'][name]['remote_endpoint']
                 for name in lanes), 'physical lane destination differs from activation')
     indices = [draw['draw_index'] for draw in plan['draws']]
     require(indices and indices == list(range(len(indices))), 'capture draw indices are not contiguous')
-    if not plan.get('sampled_window_ref'):
+    if not window:
         require(len(indices) == len(lanes), 'bounded capture requires one group per lane')
     require(len({capture['lane_transports'][name]['local_endpoint'] for name in lanes}) == len(lanes),
             'TP4 lanes must have distinct local endpoints')
@@ -148,13 +198,13 @@ def episode_concurrency(config, plan, lane, replicates):
     settings = capture.get('episode_concurrency')
     if settings is None:
         return 1
-    require(plan.get('sampled_window_ref') and lane is not None and
+    require((plan.get('sampled_window_ref') or plan.get('native_route_roster_ref')) and lane is not None and
             set(settings) == set(capture['lanes']),
             'episode concurrency requires an explicit formal TP4 lane profile')
     mode=capture.get('dispatch_unit','recording')
-    require(mode in ('recording','training_batch'),'unknown rollout dispatch unit')
+    require(mode in ('recording','training_batch','workflow_batch'),'unknown rollout dispatch unit')
     limit=replicates if mode=='recording' else len(plan['draws'])*replicates
-    require(all(type(n) is int and n>=1 and (mode=='training_batch' or n<=limit) for n in settings.values()),
+    require(all(type(n) is int and n>=1 and (mode!='recording' or n<=limit) for n in settings.values()),
             'invalid per-lane in-flight capacity')
     return settings[lane]
 
@@ -179,8 +229,8 @@ def complete_wave(episodes, concurrency):
     return [finish(replies[i]) for i, (_, _, finish) in enumerate(episodes)]
 
 
-def dispatch_draws(draws,prepare,concurrency,unit):
-    """Schedule a whole policy window; keep admission and result writes serial."""
+def dispatch_draws(draws,prepare,concurrency,unit,*,prepare_ahead=False):
+    """Schedule a policy window and overlap HTTP with ordered result handling."""
     if unit=='recording':
         for draw in draws:
             pending=[]
@@ -195,21 +245,43 @@ def dispatch_draws(draws,prepare,concurrency,unit):
     require(unit=='training_batch' and concurrency>=1,'wrong training dispatch mode')
     # Prepare all lane-owned requests, reconciling every old intent before
     # any new contact. This also handles partial groups and the last short batch.
-    pending=[];seen=set()
-    for draw in draws:
-        for (transport,packet,finish),store in prepare(draw):
-            rid=packet['request_id']
-            require(rid not in seen,'duplicate request in training batch');seen.add(rid)
-            if transport.inspect(packet)['state']=='absent':pending.append((transport,packet,finish,store))
-            else:store(finish(request_once(transport,packet)))
-    remaining=iter(pending)
+    metrics = dict(fresh_requests=0, reconciled_requests=0, completed_requests=0,
+                   result_processing_seconds=0.)
+    prepare_started = time.monotonic()
+    seen=set()
+    def pending():
+        for draw in draws:
+            for (transport,packet,finish),store in prepare(draw):
+                rid=packet['request_id']
+                require(rid not in seen,'duplicate request in training batch')
+                seen.add(rid)
+                if transport.inspect(packet)['state']=='absent':
+                    metrics['fresh_requests'] += 1
+                    yield transport,packet,finish,store
+                else:
+                    require(not prepare_ahead, 'fresh dispatch found an existing request')
+                    store(finish(request_once(transport,packet)))
+                    metrics['reconciled_requests'] += 1
+    remaining=pending()
+    if not prepare_ahead:
+        # Recovery must reconcile the entire window before any new contact.
+        remaining=iter(list(remaining))
+    dispatch_started = time.monotonic()
+    metrics['prepare_seconds'] = dispatch_started - prepare_started
+    metrics['inflight_limit'] = concurrency
+    first_submit=None
+    preparation=0.
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         active={}
         def fill():
+            nonlocal first_submit,preparation
             while len(active)<concurrency:
+                started=time.monotonic()
                 job=next(remaining,None)
+                preparation+=time.monotonic()-started
                 if job is None:break
                 transport,packet,finish,store=job
+                if first_submit is None:first_submit=time.monotonic()
                 active[pool.submit(request_once,transport,packet)]=finish,store
         fill()
         while active:
@@ -217,12 +289,295 @@ def dispatch_draws(draws,prepare,concurrency,unit):
             results=[]
             for future in ready:
                 finish,store=active.pop(future);results.append((finish,store,future.result()))
-            for finish,store,reply in results:store(finish(reply))
+            # ContactJournal and the global ledger have committed these replies.
+            # Hand the vacant slots back to HTTP before the single writer parses
+            # responses and publishes groups. At most one completion wave is
+            # buffered beyond the configured in-flight limit.
             fill()
+            processing_started = time.monotonic()
+            for finish,store,reply in results:
+                store(finish(reply))
+                metrics['completed_requests'] += 1
+            metrics['result_processing_seconds'] += time.monotonic() - processing_started
+    metrics['dispatch_to_group_seconds'] = time.monotonic() - dispatch_started
+    if prepare_ahead:
+        metrics['preparation_overlapped_seconds']=preparation
+        if first_submit is not None:
+            metrics['first_submit_seconds']=first_submit-prepare_started
+            metrics['dispatch_to_group_seconds']=time.monotonic()-first_submit
+    return metrics
 
 
-def admitted_routes(current, endpoint, profile, sampled):
-    from bounded_tp4 import validate_routes
+def dispatch_workflows(workflows, concurrency):
+    """Batch ready workflow stages while the lane owns all mutable session state."""
+    started = time.monotonic()
+    active = list(workflows)
+    setup_seconds = time.monotonic() - started
+    metrics = []
+    while active:
+        stage_started = time.monotonic()
+        frontier = []
+        for workflow, store, response in active:
+            try:
+                stage = workflow.send(response)
+            except StopIteration as done:
+                store(done.value)
+            else:
+                frontier.append((workflow, store, stage, [None] * len(stage)))
+
+        def prepare(entry):
+            _, _, stage, replies = entry
+            next_reply = 0
+            arrived = {}
+            for index, (transport, packet, _) in enumerate(stage):
+                def store(reply, index=index):
+                    nonlocal next_reply
+                    arrived[index] = reply
+                    while next_reply in arrived:
+                        r = arrived.pop(next_reply)
+                        replies[next_reply] = stage[next_reply][2](r)
+                        next_reply += 1
+
+                yield (transport, packet, lambda reply: reply), store
+
+        if frontier:
+            stage_ready_seconds = time.monotonic() - stage_started
+            metrics.append(dict(dispatch_draws(frontier, prepare, concurrency, 'training_batch'),
+                                stage_ready_seconds=stage_ready_seconds))
+        active = [(workflow, store, replies) for workflow, store, _, replies in frontier]
+    return dict(workflow_setup_seconds=setup_seconds, workflow_stages=metrics,
+                workflow_seconds=time.monotonic() - started)
+
+
+SYSTEM_DAG = (
+    ('P', ()), ('S1', ()), ('S2', ('S1',)), ('D', ('P', 'S1', 'S2')),
+)
+
+
+def native_workflow(ref, root):
+    """Resolve the same SDK entry as evaluation before opening the request ledger."""
+    from importlib.metadata import version
+    profile = read(ref)
+    require(profile['schema']=='omni-train-openjiuwen-v1' and
+            type(profile['timeout_seconds']) is int and profile['timeout_seconds']>0 and
+            type(profile['episodes_in_flight']) is int and profile['episodes_in_flight']>0 and
+            version('openjiuwen')==profile['sdk_version'], 'wrong TRAIN workflow configuration or SDK')
+    path = BASE/'collection-dispatch-integration/production-pipeline-next-version-v1/recording_workflow.py'
+    require(pin(path)['sha256']==profile['implementation_sha256'], 'TRAIN workflow implementation drift')
+    from openjiuwen.core.common.logging.log_config import configure_log_config
+    configure_log_config(dict(profile.get('logging', {}), log_path=str(root/'environment'/'openjiuwen')))
+    invoke = load(path, 'omni_train_recording_workflow').invoke_recording
+    graph = dict(dag=[dict(id=node, needs=list(parents)) for node,parents in SYSTEM_DAG])
+    return profile, invoke, graph
+
+
+class DemandGate:
+    """Work-conserving per-lane admission of SDK-ready calls; no packet rewriting."""
+
+    def __init__(self, limit, config):
+        from collections import Counter, defaultdict, deque
+        self.limit, self.config = limit, config
+        self.pending = defaultdict(deque)
+        self.running, self.recordings, self.grants = {}, Counter(), Counter()
+        self.next_read = 0.
+        self.demand = {n:v*config['lookahead_packages'] for n,v in config['targets'].items()}
+        self.rate = dict.fromkeys(self.demand, 1.)
+        self.parents = dict(SYSTEM_DAG)
+        self.parents['system'] = ('P','S1','S2','D')
+
+    def refresh(self):
+        if time.monotonic() < self.next_read:
+            return
+        self.next_read = time.monotonic()+self.config['feedback_interval_seconds']
+        p = Path(self.config['path'])
+        require(p.is_absolute() and p==p.resolve(), 'redirected TRAIN demand')
+        try:
+            value=json.loads(p.read_bytes())
+        except FileNotFoundError:
+            return
+        demand,rate=value['demand'],value['yield_rate']
+        require(value['anchor']==self.config['anchor'] and set(demand)==set(rate)==set(self.demand)
+                and all(type(v) is int and v>=0 for v in demand.values())
+                and all(type(v) in (float,int) and 0<v<=1 for v in rate.values()), 'foreign TRAIN demand')
+        self.demand,self.rate=demand,rate
+
+    def pump(self):
+        while len(self.running)<self.limit:
+            stages = [n for n,q in self.pending.items() if q]
+            if not stages:
+                return
+            def priority(stage):
+                active = sum(n==stage for n,_ in self.recordings)
+                # Prefer an available child directly. When it cannot run, give
+                # its parents the same deficit discounted by dependency distance.
+                needs = [self.demand[n]/self.rate[n]/(1+active) for n in self.demand if n==stage]
+                for n in self.demand:
+                    if stage in self.parents[n]:
+                        needs.append(self.demand[n]/self.rate[n]/(2+active))
+                return max(needs,default=0)
+            node=max(stages,key=lambda n:(priority(n),-self.pending[n][0][0]))
+            _,key,rid=self.pending[node].popleft()
+            if key.cancelled():
+                continue
+            self.running[key]=(node,rid)
+            self.recordings[node,rid]+=1
+            self.grants[node]+=1
+            key.set_result(None)
+
+    async def acquire(self, stage, rid):
+        self.refresh()
+        key=asyncio.get_running_loop().create_future()
+        self.pending[stage].append((time.monotonic_ns(),key,rid))
+        self.pump()
+        try:
+            await key
+        except BaseException:
+            self.release(key)
+            raise
+        return key
+
+    def release(self, key):
+        scope=self.running.pop(key,None)
+        if scope is not None:
+            self.recordings[scope]-=1
+            if self.recordings[scope]==0:
+                del self.recordings[scope]
+        self.pump()
+
+
+
+def dispatch_native_workflows(workflows, concurrency, runtime, *, demand=None):
+    """The SDK admits stages. Only the original journaled transport sends HTTP."""
+    profile, invoke, graph = runtime
+    started = time.monotonic()
+    requests = 0
+    completed = 0
+    preparation_seconds = 0.0
+    first_submit = None
+
+    gate = DemandGate(concurrency,demand) if demand else None
+
+    async def run(pool):
+        nonlocal requests, completed, first_submit, preparation_seconds
+        loop = asyncio.get_running_loop()
+        limit = asyncio.Semaphore(concurrency)
+        submitted = asyncio.Event()
+        failure = None
+
+        async def episode(work):
+            nonlocal requests, completed, failure
+            sample_id, pipeline, admit, consume, transport, close, store = work
+            async def contact(packet):
+                nonlocal requests, first_submit
+                key = await gate.acquire(packet['stage'],sample_id) if gate else await limit.acquire()
+                try:
+                    if failure is not None:
+                        raise failure
+                    admit(packet)
+                    if first_submit is None:
+                        first_submit = time.monotonic()
+                        submitted.set()
+                    requests += 1
+                    return await loop.run_in_executor(pool, request_once, transport, packet)
+                finally:
+                    if gate:
+                        gate.release(key)
+                    else:
+                        limit.release()
+
+            async def execute(sid, node, parents):
+                nonlocal failure
+                try:
+                    stage = node['id']
+                    require(sid==sample_id and set(parents)==set(node['needs']), 'foreign TRAIN stage')
+                    calls = pipeline.calls(stage)
+                    # Join all already submitted work before surfacing a failure.
+                    replies = await asyncio.gather(*(contact(p) for p,_ in calls), return_exceptions=True)
+                    for reply in replies:
+                        if isinstance(reply, BaseException):
+                            raise reply
+                    for (packet, parser), reply in zip(calls,replies,strict=True):
+                        consume(packet,parser,reply)
+                    pipeline.accept(stage, [p for p,_ in calls], replies)
+                    return dict(requests=len(calls))
+                except Exception as exc:
+                    if failure is None:
+                        failure = exc
+                    raise
+
+            await invoke(graph, sample_id, execute, profile['timeout_seconds'])
+            require(set(pipeline.stages)>=dict(SYSTEM_DAG).keys(), 'openJiuwen left an unfinished TRAIN stage')
+            store(close())
+            completed += 1
+
+        remaining = iter(workflows)
+        active = {}
+        exhausted = False
+
+        async def supervise(work):
+            nonlocal failure
+            try:
+                await episode(work)
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
+                raise failure
+
+        try:
+            while not exhausted or active:
+                if failure is not None:
+                    raise failure
+                if not exhausted and len(active) < profile['episodes_in_flight']:
+                    t = time.monotonic()
+                    try:
+                        work = next(remaining)
+                    except StopIteration:
+                        exhausted = True
+                    finally:
+                        preparation_seconds += time.monotonic() - t
+                    if not exhausted:
+                        job = asyncio.create_task(supervise(work))
+                        active[job] = None
+                        if first_submit is None:
+                            # SDK admission uses nested tasks. Wait for the first
+                            # actual executor handoff before preparing the next input.
+                            handoff = asyncio.create_task(submitted.wait())
+                            try:
+                                await asyncio.wait((job, handoff), return_when=asyncio.FIRST_COMPLETED)
+                                if job.done():
+                                    job.result()
+                                    del active[job]
+                            finally:
+                                handoff.cancel()
+                                await asyncio.gather(handoff, return_exceptions=True)
+                        else:
+                            await asyncio.sleep(0)
+                        continue
+                if active:
+                    finished, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+                    for job in finished:
+                        job.result()
+                        del active[job]
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+            # Do not cancel an HTTP task whose request may be in the ledger.
+            await asyncio.gather(*active, return_exceptions=True)
+            if isinstance(exc, Exception):
+                raise failure
+            raise
+
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        asyncio.run(run(pool))
+    return dict(workflow_seconds=time.monotonic()-started, workflow_episodes=completed,
+                workflow_requests=requests, inflight_limit=concurrency,
+                grants_by_node=dict(gate.grants) if gate else None,
+                workflow_preparation_seconds=preparation_seconds,
+                workflow_first_submit_seconds=None if first_submit is None else first_submit-started)
+
+
+def admitted_routes(current, endpoint, profile, sampled, *, boundary=None):
+    from bounded_tp4 import isolated_boundary_routes, validate_routes
     from publication import validate_publication
     if current['kind']=='branch_initial':
         pub=read(current['admission_ref'])
@@ -232,13 +587,17 @@ def admitted_routes(current, endpoint, profile, sampled):
                 'initial adapter has no matching training admission')
     else:
         pub=validate_publication(current['publication_ref'])
+        if pub['status']=='candidate_for_updated_parity':
+            require(boundary in ('D','system') and sampled,
+                    'unpublished candidate cannot enter a training or ordinary inference window')
+            return isolated_boundary_routes(pub,endpoint,profile)
     return validate_routes(pub,endpoint,profile,sampled=sampled)
 
 
 def prepared_annotations(root, config, plan):
     # Older controllers validated labels without returning a batch receipt.
     marker=root.parent/'PREPARED.json'
-    if not plan.get('sampled_window_ref') or not marker.is_file():
+    if not (plan.get('sampled_window_ref') or plan.get('native_route_roster_ref')) or not marker.is_file():
         return None
     prepared=read(pin(marker))
     if 'annotation_batch_ref' not in prepared:
@@ -255,7 +614,233 @@ def prepared_annotations(root, config, plan):
     return batch['rows']
 
 
-def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lane=None):
+def prepare_system_roots(config, draw, annotation, ep, identity):
+    """Prepare both roots without contacting a model."""
+    from business import Session
+    from rails import bind_selected_features, session_for
+
+    session = session_for(Session, config['capture'], ep, identity)
+    bind_selected_features(session, draw)
+    sample = selected_sample(draw, session)
+    if config['capture'].get('native_route_evidence'):
+        check_system_input_custody(session, sample)
+    prepared = session.prepare(sample)['prepared']
+    event = session.retrieve(sample)
+    # Native route evidence measures the current system on TRAIN. A retrieval
+    # miss belongs to that evidence and must not fail unrelated recordings.
+    if config.get('prepare_mode') != 'domain_boundary_acquisition' and not config['capture'].get('native_route_evidence'):
+        require(annotation['gold_intent_id'] in event['actual_returned_ranked_intent_ids'],
+                'retrieval changed from admitted screen; no ineligible/refill')
+    return session, sample, prepared, event
+
+
+def boundary_system_context(sample, prepared, event):
+    return dict(scope='system',recording=sample['reference_id'],
+                audio=prepared['audio_sha256'],transport_audio=prepared['transport_audio_sha256'],
+                binding={k:prepared['binding'][k] for k in ('knowledge_id','cache_id','source_policy_id')},
+                returned_intents=event['actual_returned_ranked_intent_ids'])
+
+
+def boundary_context(context, packets):
+    root_wires = sorted([p['stage'],p['wire_sha256']] for p in packets)
+    if context['scope']=='D':
+        require(root_wires==[['D',context['wire']]], 'D boundary needs exactly one frozen request')
+    else:
+        require(sum(node=='P' for node,_ in root_wires)==1 and
+                any(node=='S1' for node,_ in root_wires) and
+                all(node in ('P','S1') for node,_ in root_wires), 'incomplete system boundary roots')
+    return dict(context,root_wires=root_wires)
+
+
+def boundary_d_seed(context):
+    return int(digest(dict(wire=context['wire'], source=context['frozen_source']))[:15],16)
+
+
+def boundary_d_wire(packet, context, capture, protocol, identity):
+    """Keep the request body independent of the arm's request/journal identity."""
+    profile = read(capture.get('native_d_profile_ref') or capture['profile_ref'])
+    return sample_packet(packet,profile,dict(identity,seed=boundary_d_seed(context)),protocol,
+                         capture.get('completion_tokens_by_node'))
+
+
+def restore_native_boundary_d(session, draw):
+    """Open a closed openJiuwen decision in the current harness, with read-only evidence."""
+    from business import BASE as business_root
+    from official_source import source as validated_source
+
+    record = draw['record']
+    ref = record['online']['native_d_input']
+    spec = read(ref)
+    require(set(spec)=={'schema','prepared_ref','closure_ref','collection_ref','d_config_ref','packet_ref'}
+            and spec['schema']=='omni-frozen-native-d-input-v1', 'invalid frozen native D input')
+    prepared, closure, collection, config, captured = (
+        read(spec[k]) for k in ('prepared_ref','closure_ref','collection_ref','d_config_ref','packet_ref'))
+    sid = record['sample_id']
+    require(prepared['sample_id']==captured['sample_id']==sid
+            and prepared['reference_id']==record['recording_ref_id']
+            and captured['stage']=='D' and captured['original_packet']['stage']=='D'
+            and captured['fresh_capture_identity']['split']=='TRAIN'
+            and collection['synthetic_fixture'] is False and collection['thinking'] is False
+            and closure['status']=='CLOSED_IMMUTABLE' and closure['split']=='train'
+            and closure['watermark']['recordings']==1
+            and closure['journal_identities']=={n:v['journal_identity'] for n,v in collection['stages'].items()}
+            and all(j['run_id']==captured['fresh_capture_identity']['run_id']
+                    and j['attempt_id']==captured['fresh_capture_identity']['episode_id']
+                    for j in closure['journal_identities'].values())
+            and config['collection_pin']==spec['closure_ref'],
+            'frozen native D input does not bind the recorded TRAIN episode')
+    episode = Path(spec['packet_ref']['path']).parent
+    require(episode==episode.resolve() and
+            Path(ref['path'])==Path(ref['path']).resolve() and
+            Path(spec['packet_ref']['path'])==episode/(captured['request_id']+'.packet.json') and
+            Path(spec['collection_ref']['path'])==episode/'NATIVE-ROUTE-COLLECTION.json' and
+            all(Path(spec[k]['path']).is_relative_to(episode/'business')
+                and Path(spec[k]['path'])==Path(spec[k]['path']).resolve()
+                for k in ('prepared_ref','closure_ref','d_config_ref')) and
+            Path(collection['output_root'])==episode/'business',
+            'frozen native D input redirected outside its original episode')
+    sample = selected_sample(draw,session)
+    local = session.prepare(sample)['prepared']
+    proof = read(prepared['source_proof_ref'])
+    require(all(prepared[k]==local[k] for k in
+                ('sample_id','reference_id','audio_sha256','audio_object_sha256','transport_audio_sha256')) and
+            all(proof[k]==sample[k] for k in ('reference_id','source_id','source_record_sha256')) and
+            digest(collection)==prepared['binding']['config_version'] and
+            prepared['binding']==closure['configured_binding'] and
+            all(prepared['binding'][k]==local['binding'][k] for k in ('knowledge_id','cache_id','source_policy_id')),
+            'frozen native D input does not match current audio and knowledge custody')
+    collector = copy.copy(session.collector(sid))
+    collector.ids = prepared['binding']
+    collector.version = prepared['binding']['config_version']
+    collector.policy_seal = read(collection['source_policy']['complete'])
+    collector.cfg = dict(collection, output_root=str(session.root),
+                         readonly_roots=list(dict.fromkeys([*collector.cfg['readonly_roots'],str(episode)])))
+    collector.reader = session.original.Reader([*collector.cfg['readonly_roots'],str(session.root)])
+    # The existing Source verifies the closed branch receipts and the original
+    # runtime must reproduce the exact model request, including audio bytes.
+    path = spec['d_config_ref']['path']
+    source = validated_source(collector,path,prepared,None,config['machine_validation_pin'],business_root)
+    runtime = session.dmodule.factory(collector,path,source=source)
+    original = runtime.request(runtime.prepare_recording(sid))
+    expected = captured['original_packet']
+    require(original==expected, 'frozen native D request changed on replay: '+
+            ', '.join(sorted(k for k in set(original)|set(expected) if original.get(k)!=expected.get(k))))
+    return original, runtime, spec['closure_ref']['sha256']
+
+
+def prepare_boundary_d(session, draw):
+    from material import hydrate_packets, selected
+    from rails import bind_selected_features, bind_selected_prepared
+
+    if 'native_d_input' in draw['record']['online']:
+        bind_selected_features(session,draw)
+        original,runtime,closure = restore_native_boundary_d(session,draw)
+        targets,runtimes = [original],{original['request_id']:(runtime,original)}
+    else:
+        bind_selected_prepared(session,draw)
+        sample = selected_sample(draw,session)
+        session.prepare(sample)
+        targets,runtimes,closure = legacy_boundary_d(session,draw,hydrate_packets,selected)
+    original, = targets
+    context = dict(scope='D',recording=draw['record']['recording_ref_id'],
+                   frozen_source=closure,wire=original['wire_sha256'])
+    return targets, runtimes, context
+
+
+def legacy_boundary_d(session, draw, hydrate_packets, selected):
+    packets, evidence = selected(draw)
+    original, = [p for p in packets if p['stage']=='D']
+    source, = [v['output'] for v in evidence.values() if isinstance(v.get('output'),dict)
+               and 'closure' in v['output'] and 'prepared' in v['output']]
+    runtimes = {}
+    targets = hydrate_packets(session,draw,[original],d_runtimes=runtimes)
+    require(len(targets)==1 and targets[0]['sample_id']==draw['record']['sample_id'],
+            'foreign frozen D request')
+    return targets, runtimes, source['closure']['sha256']
+
+
+def check_system_input_custody(session, sample):
+    """Resolve pinned features before the native workflow can submit model calls."""
+    sid, rid = sample['sample_id'], sample['reference_id']
+    if rid in session.vector_overlays:
+        # bind_selected_features has already verified the original vector,
+        # task binding and audio identity.
+        return
+    entry = (session.read(session.spec['cache_entry']) if rid in session.spec['cached_references']
+             else session.index.get('vectors', rid, True))
+    require(entry is not None, 'TRAIN DAG feature preparation pending: missing frozen vector')
+    vector = (entry if isinstance(entry,dict) else entry[0]).get('vector')
+    if vector is not None:
+        path = Path(vector['path'])
+        require(path.is_file() and ('bytes' not in vector or path.stat().st_size==vector['bytes']),
+                'TRAIN DAG feature preparation pending: missing pinned vector object')
+    if sid == session.frozen_ready['sample_id']:
+        return
+    custody = session.index.get('custody', sid, True)
+    require(custody is not None, 'TRAIN DAG feature preparation pending: missing frozen audio custody')
+    ref = custody[0]['audio_ref']
+    path = Path(ref['path'])
+    require(path.is_file() and ('bytes' not in ref or path.stat().st_size==ref['bytes']),
+            'TRAIN DAG feature preparation pending: missing pinned audio object')
+
+
+def seal_native_parents(ep, session, draw, prepared, packets, items, *, profile_ref, protocol_ref):
+    """Publish read-only route evidence from replies the existing workflow consumed."""
+    scope = tuple(packets)
+    require(scope in (('S1',), ('P','S1','S2')) and not session.spec['synthetic'],
+            'native route evidence requires a real workflow prefix')
+    sid = prepared['sample_id']
+    require(draw['record']['sample_id']==sid and draw['record']['recording_ref_id']==prepared['reference_id'],
+            'native route evidence belongs to a different TRAIN drawing')
+    by_id = {item['packet']['request_id']:item for item in items}
+    require(len(by_id)==len(items) and packets['S1'], 'incomplete or duplicated workflow decisions')
+    if 'P' in packets:
+        require(len(packets['P'])==1, 'workflow must have one P decision')
+    observed, refs = {}, {}
+    for stage, nodes in packets.items():
+        observed[stage], refs[stage] = {}, []
+        for p in nodes:
+            rid=p['request_id']; item=by_id[rid]; reply=item['reply']; envelope=reply['native_envelope']
+            require(item['packet']==p and p['sample_id']==sid and p['stage']==stage
+                    and rid==envelope['request_id'] and stage==envelope['stage']
+                    and rid not in observed[stage], 'native route evidence differs from consumed request')
+            if reply['finish_reason']!='stop' or item['output']['terminal']!='valid_final':
+                # A completed, invalid answer is not a valid parent and is not
+                # relabelled as an empty branch. Keep its original call journal.
+                return None
+            ref=item['native_packet_ref']
+            require(Path(ref['path'])==ep/(rid+'.packet.json'), 'sealed packet outside episode')
+            refs[stage].append(ref); observed[stage][rid]=envelope
+
+    def immutable(name, value):
+        path=ep/name
+        if path.exists():
+            ref=pin(path)
+            require(read(ref)==value, 'sealed TRAIN route evidence changed: '+name)
+            return ref
+        return save(path,value)
+
+    collector=session.collector(sid)
+    journal=collector.cfg['stages']['S1']['journal_identity']
+    require(all(v['journal_identity']==journal for v in collector.cfg['stages'].values())
+            and all(p['fresh_capture_identity']['split']=='TRAIN'
+                    and p['fresh_capture_identity']['run_id']==journal['run_id']
+                    and p['fresh_capture_identity']['attempt_id']==journal['attempt_id']
+                    for state in packets.values() for p in state),'foreign TRAIN episode')
+    clock=immutable('NATIVE-ROUTE-JOURNAL.json',dict(schema='omni-original-journal-v1',
+        journal_run_id=journal['run_id'],collection_config_ref=immutable('NATIVE-ROUTE-COLLECTION.json',collector.cfg),
+        capture_profile_ref=profile_ref,capture_protocol_ref=protocol_ref,read_roots=[str(ep)]))
+    # The packet files already contain the audio wire. Save their handles here;
+    # the candidate materializer will resolve the exact packets only once.
+    head={k:prepared[k] for k in ('schema','sample_id','reference_id','recording','binding',
+        'source_proof_ref','original_audio_ref','audio_sha256','audio_object_sha256','transport_audio_sha256')}
+    return immutable('NATIVE-ROUTE-'+('S1' if scope==('S1',) else 'PS2')+'.json',dict(
+        schema='omni-native-parent-witness-v1',split='TRAIN',sample_id=sid,reference_id=prepared['reference_id'],
+        prepared=head,packets=refs,observed=observed,business_ref=pin(ep/'BUSINESS.json'),original_journal_ref=clock,
+        selected_draw_ref=immutable('NATIVE-ROUTE-DRAW.json',draw)))
+
+
+def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lane=None,prepare_ahead=False):
     """Real generation via the existing DirectHTTP protocol; actor capture later."""
     root=Path(root);require(execution_enabled is True,'capture disabled')
     require((root/'SELECTED.json').exists(),'prepare single input first')
@@ -267,36 +852,88 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
     require(c['unknown']=='journal_reconcile_never_resend' and c['retry'] is False,'no replay/refill')
     protocol=load(BASE/'rollout-capture-contract/capture.py','fresh_original_capture_protocol')
     profile=read(c['profile_ref']);protocol.validate_profile(profile)
+    route_evidence=c.get('native_route_evidence',False)
+    boundary_scope=c.get('native_boundary_scope')
+    if boundary_scope is not None:
+        scope=config.get('rollout_scope',config['sampling']['scope'])
+        require(config.get('finite_capture') and boundary_scope in ('D','system') and
+                ((boundary_scope=='system' and scope=='system' and route_evidence) or
+                 (boundary_scope=='D' and scope=='node')),
+                'boundary capture requires one registered native decision per TRAIN recording')
+    require(type(route_evidence) is bool and (not route_evidence or
+            config.get('rollout_scope',config['sampling']['scope'])=='system'),
+            'parent evidence export requires a configured system workflow')
+    protocol_ref=pin(BASE/'rollout-capture-contract/capture.py') if route_evidence else None
+    d_profile = profile
+    if 'native_d_profile_ref' in c:
+        require(route_evidence or boundary_scope=='D',
+                'D profile requires native route evidence or a frozen D boundary')
+        d_profile = read(c['native_d_profile_ref'])
+        protocol.validate_profile(d_profile)
+        require({k: v for k, v in d_profile.items() if k != 'output_contract'} ==
+                {k: v for k, v in profile.items() if k != 'output_contract'},
+                'D profile may only change the output contract')
+        require(protocol.output_contract_mode(d_profile, 'D') in (protocol.SCHEMA_PROMPT, protocol.SCHEMA_USER),
+                'D profile requires the native JSON prompt contract')
     require(c['endpoint_policy_ref']==config['policy']['runtime_evidence_ref'],'endpoint must be the witnessed published policy')
     runtime_evidence=read(c['endpoint_policy_ref'])
     base_transport=read(c['transport_config_ref'])
     routes=None
+    window = plan.get('sampled_window_ref') or plan.get('native_route_roster_ref')
     if runtime_evidence.get('schema') in ('omni-bounded-tp4-endpoints-v1','continuous-training-endpoints-v1'):
-        routes=admitted_routes(current,c['endpoint_policy_ref'],profile,bool(plan.get('sampled_window_ref')))
+        routes=admitted_routes(current,c['endpoint_policy_ref'],profile,bool(window),boundary=boundary_scope)
+        require(c.get('dedicated_finite_lane') is None or config.get('finite_capture'),
+                'dedicated lane routing requires finite registration')
         assignments=lane_plan(plan,c,routes)
     else:
         require(runtime_evidence['target_http_sampling_supported'] is True and runtime_evidence['observed_token_ids_and_logprobs'] is True,'actual target HTTP token/probability protocol not witnessed')
         require(runtime_evidence['endpoint']==base_transport['endpoint'] and runtime_evidence['engine_required']==profile['engine_required'] and runtime_evidence['sampling']==profile['sampling'],'effective behavior engine/distribution not authenticated')
+    sampling_activations = {}
+    if (config.get('finite_capture') and current['kind'] == 'checkpoint') or route_evidence or boundary_scope:
+        require(runtime_evidence['schema'] == 'continuous-training-endpoints-v1', 'FINITE_CHECKPOINT_ENDPOINTS')
+        if route_evidence or boundary_scope:
+            weights,=[a for a in current['assets'] if Path(a['path']).name=='adapter_model.safetensors']
+        for name in c['lanes']:
+            activation_ref = read(runtime_evidence['lanes'][name])['activation_ref']
+            active = read(activation_ref)
+            if route_evidence or boundary_scope:
+                require(active['fixture'] is active['base'] is False and active['policy_version']==current['version']
+                        and type(active['adapter_id']) is int and active['adapter_id']>0
+                        and active['weights_ref']['sha256']==weights['sha256'],
+                        'TRAIN route export must bind the observed LoRA')
+            sampling_activations[name] = dict(
+                activation_sha256=activation_ref['sha256'], adapter_id=active['adapter_id'],
+                policy_version=active['policy_version'], adapter_sha256=active['weights_ref']['sha256'])
     require(draw_index is None or (lane is None and routes is not None and
                 type(draw_index) is int and draw_index in assignments),
             'partial capture requires a bound TP4 draw')
-    require(lane is None or (routes is not None and plan.get('sampled_window_ref') and lane in routes),
+    require(lane is None or (routes is not None and window and lane in routes),
             'lane capture requires a frozen sampled TRAIN window')
     require(read(pin(root/'CONSUMER.json'))['sampling_distribution']==profile['sampling'],'consumer behavior distribution differs from actual sampler')
     mapping=read(read(pin(root/'CONSUMER.json'))['recording_map_ref'])
     origins={r['recording_ref_id']:r for r in mapping['records']}
-    replicates=learning['kernel']['G']
+    replicates=1 if boundary_scope else learning['kernel']['G']
+    boundary_inputs = (read(pin(root/'BOUNDARY-INPUTS.json'))['recordings']
+                       if boundary_scope is not None else {})
     concurrency=episode_concurrency(config,plan,lane,replicates)
-    batch_dispatch=c.get('dispatch_unit','recording')=='training_batch'
-    if batch_dispatch:require(plan.get('sampled_window_ref') and lane is not None,'batch dispatch requires a sampled lane')
+    unit = c.get('dispatch_unit', 'recording')
+    batch_dispatch = unit == 'training_batch'
+    workflow_batch = unit == 'workflow_batch'
+    sdk = native_workflow(c['native_workflow_ref'], root) if c.get('native_workflow_ref') else None
+    require(not sdk or (workflow_batch and route_evidence), 'TRAIN SDK requires DAG evidence batching')
+    if batch_dispatch or workflow_batch:
+        require(window and lane is not None, 'batch dispatch requires a sampled lane')
     from official import sources
     from contextlib import nullcontext
     prepared_rows=prepared_annotations(root,config,plan)
     source_context=sources(config) if prepared_rows is None else nullcontext((None,None))
     with source_context as (official_sources,_), business_scope():
         from direct_transport import DirectHTTP
+        require(not sampling_activations or getattr(DirectHTTP,'verifies_sampling_activation',False),
+                'finite successor requires an adapter-verifying transport in the frozen release')
         from business import Session
         screened_parsers = {}
+        outcomes = {}
         # Shared asset index remains ORIGINAL. Each episode owns isolated mutable
         # business state; duplicate query draws cannot share request identities.
         boot=read(save(root/'RUN-BOOT.json',dict(boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())))['boot_id'] if not (root/'RUN-BOOT.json').exists() else read(pin(root/'RUN-BOOT.json'))['boot_id']
@@ -305,7 +942,19 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
             if draw_index is not None and index!=draw_index:return
             if lane is not None and assignments[index]!=lane:return
             directory=root/'groups'/str(d['draw_index']);directory.mkdir(parents=True,exist_ok=True)
-            if (directory/'GENERATED.json').exists():return
+            def count_episode(episode):
+                for item in episode['calls']:
+                    node=item['packet']['stage'];limit=item['packet']['wire']['max_tokens']
+                    row=outcomes.setdefault(node,dict(requests=0,length=0,max_observed_tokens=0,limit=limit))
+                    require(row['limit']==limit,'different completion limits inside the same node window')
+                    row['requests']+=1
+                    row['length']+=item['reply']['finish_reason']=='length'
+                    row['max_observed_tokens']=max(row['max_observed_tokens'],len(item['token_ids']))
+            if (directory/'GENERATED.json').exists():
+                if c.get('completion_tokens_by_node'):
+                    for episode in read(pin(directory/'GENERATED.json'))['episodes']:
+                        count_episode(episode)
+                return
             origin=origins[d['record']['recording_ref_id']]
             if prepared_rows is None:
                 annotation=selected_annotation(d,c,root,official_sources)
@@ -313,8 +962,15 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
                 annotation=prepared_rows[index]
                 save(root/'annotations'/(digest(d['record']['recording_ref_id'])+'.json'),annotation)
             snapshot=clock['groups'][d['group_id']]['snapshot']
-            require((concurrency==1 and not batch_dispatch) or (snapshot['rollout_scope']=='node' and (snapshot['target_nodes']==['P'] or (snapshot['target_nodes']==['S1'] and 'node_input_ref' in d['record']['online']))),
-                    'concurrent capture requires one independent node request per episode')
+            if boundary_scope=='D':
+                require(snapshot['rollout_scope']=='node' and snapshot['target_nodes']==['D'] and concurrency==1
+                        and not (workflow_batch or batch_dispatch),
+                        'D boundary needs the frozen single-decision lane')
+            elif workflow_batch:
+                require(snapshot['rollout_scope']=='system','workflow batching requires a system rollout')
+            else:
+                require((concurrency==1 and not batch_dispatch) or (snapshot['rollout_scope']=='node' and (snapshot['target_nodes']==['P'] or (snapshot['target_nodes'] in (['S1'],['S2']) and 'node_input_ref' in d['record']['online']))),
+                        'concurrent capture requires one independent node request per episode')
             # One immutable screened wire for this draw. Materialize lazily:
             # a fully reconciled draw does not need its source packet again.
             screened_packet=None
@@ -323,6 +979,8 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
                 require(k not in episodes and episode['replicate']==k and
                         episode['episode_id']==d['group_id']+':e'+str(k),'episode belongs to another draw')
                 episodes[k]=episode
+                if c.get('completion_tokens_by_node'):
+                    count_episode(episode)
                 if len(episodes)==replicates:
                     save(directory/'GENERATED.json',dict(group_id=d['group_id'],query_draw_id=d['query_draw_id'],
                         episodes=[episodes[i] for i in range(replicates)],policy=config['policy']))
@@ -338,44 +996,56 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
                     name=assignments[index]
                     route=c['lane_transports'][name]
                     cfg=dict(base_transport,endpoint=route['local_endpoint'])
+                    if name in sampling_activations:
+                        cfg['sampling_activation'] = sampling_activations[name]
                     save(ep/'LANE.json',dict(lane=name,route=route,activation=runtime_evidence['lanes'][name]))
                 transport=lease.transport(DirectHTTP(ep,dict(cfg,journal_identity=identity)))
                 pending=[]
+                terminal_context=None
                 def transform(packet,parents):
                     seed=int(digest(dict(seed=c['seed'],draw=d['draw_index'],replicate=replicate,node=packet['stage'],branch=packet.get('branch')))[:15],16)
                     ident=dict(group_id=d['group_id'],episode_id=eid,node=packet['stage'],fold=packet['branch'] if packet['stage']=='S1' else None,
                         attempt_id=eid,replicate=replicate,seed=seed,parents=parents,run_id=plan['version'],boot_id=boot,query_id=d['record']['sample_id'],split='TRAIN')
                     if packet['stage']=='S2':ident['slot_type']=packet['branch']
-                    return sample_packet(packet,profile,ident,protocol)
+                    selected_profile = d_profile if packet['stage'] == 'D' else profile
+                    if packet['stage'] == 'D' and 'native_d_profile_ref' in c:
+                        require(packet['wire'].get('response_format') is not None,
+                                'D requires the native JSON response schema')
+                    if boundary_scope=='D':
+                        return boundary_d_wire(packet,terminal_context,c,protocol,ident)
+                    return sample_packet(packet,selected_profile,ident,protocol,c.get('completion_tokens_by_node'))
                 def admit(packet):
                     storage(root,c['runtime_storage_budget_bytes'])
                     if transport.inspect(packet)['state']=='absent':
                         require(lease is not None,'existing capture lease required');lease.check(packet,transport)
                 def consume(packet,parse,reply):
-                    reply.update(request_id=packet['request_id'],wire_sha256=packet['wire_sha256'],response_sha256=reply['native_response_sha256'])
-                    reply['receipt']=dict(request_sha256=packet['wire_sha256'],response_sha256=reply['response_sha256'])
-                    value=parse(packet,reply)
-                    online,output=normalized(packet,value,reply,wire_assets(packet,origin,ep))
-                    state=transport.inspect(packet);raw_response=state['response_bytes']
-                    obj=json.loads(raw_response);choice=obj['choices'][0]
-                    tokens=choice.get('token_ids');items=(choice.get('logprobs') or {}).get('content')
-                    require(isinstance(tokens,list) and isinstance(items,list) and len(tokens)==len(items),'observed sampled token/logprob coverage required')
-                    require(all(x['token']=='token_id:'+str(t) and x['logprob'] is not None and x['logprob']!=-9999 for t,x in zip(tokens,items)),'clamped/missing sampled probability: retain evidence, do not refill')
-                    require(obj.get('model')=='qwen3-omni-30b-a3b-instruct','actual model mismatch')
-                    if not tokens:output['terminal']='model_length' if reply['finish_reason']=='length' else 'protocol_error'
-                    reply['receipt']=dict(request_sha256=packet['wire_sha256'],response_sha256=reply['response_sha256'])
-                    envelope=reply['native_envelope'];save(ep/(packet['request_id']+'.packet.json'),packet)
-                    item=dict(packet=packet,reply=reply,online=online,output=output,annotation=annotation,
-                        parse_diagnostic={key:copy.deepcopy(value[key]) for key in
-                            ('status','reason','error','model_failure','provenance_status','provenance_audit_errors') if key in value},
-                        token_ids=tokens,behavior_logprobs=[x['logprob'] for x in items],prompt_token_ids=obj.get('prompt_token_ids'),
-                        raw_output=choice['message'].get('content') or '',usage=obj.get('usage'),envelope=envelope)
-                    item['annotation_ref']=annotation.get('source')
+                    activation = sampling_activations.get(assignments[index]) if routes is not None else None
+                    value, item = observed_call(packet, reply, transport.inspect(packet)['response_bytes'],
+                                                parse, wire_assets(packet,origin,ep), annotation, activation=activation,
+                                                boundary=boundary_scope is not None)
+                    packet_ref=save(ep/(packet['request_id']+'.packet.json'),packet)
+                    if route_evidence:
+                        item['native_packet_ref']=packet_ref
                     pending.append(item);return value,reply
                 def close_episode():
                     require(all(transport.inspect(x['packet'])['state']=='observed' for x in pending),
                             'unresolved physical request cannot close episode')
                     result=dict(episode_id=eid,replicate=replicate,calls=pending,synthetic=False)
+                    if boundary_scope is not None:
+                        require(terminal_context is not None,'missing registered native decision input')
+                        roots=['D'] if boundary_scope=='D' else ['P','S1']
+                        if boundary_scope=='D':
+                            call, = pending
+                            require(call['packet']['wire_sha256']==terminal_context['sampled_wire'],
+                                    'actual D wire differs from the prepared input')
+                        context=boundary_context(terminal_context,
+                            [p['original_packet'] for item in pending if (p:=item['packet'])['stage'] in roots])
+                        require(digest(context)==boundary_inputs[d['record']['recording_ref_id']],
+                                'observed boundary differs from the prepared input')
+                        result['boundary_context'] = context
+                        result['boundary'] = dict(scope=boundary_scope, condition=digest(context),
+                            recording=d['record']['recording_ref_id'],sample_id=d['record']['sample_id'],
+                            source_record_sha256=annotation['source_record_sha256'])
                     save(ep/'GENERATED.json',result)
                     return result
                 def call(packet,parse):
@@ -395,16 +1065,17 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
                             if node=='P':
                                 from rails import node_p_parser
                                 screened_parsers[node]=node_p_parser(c)
-                            elif node=='S1':
+                            elif node in ('S1','S2'):
                                 from s1_reply_parser import make_parser
-                                screened_parsers[node]=make_parser(c['screened_s1_parser_refs'])
+                                screened_parsers[node]=make_parser(c['screened_s1_parser_refs'],node=node)
                             else:raise ValueError('unsupported screened node')
                     else:
                         session=session_for(Session,c,ep,identity)
-                        candidates=selected_material(d)
-                        bind_selected_prepared(session,d)
-                        sample=selected_sample(d,session)
-                        session.prepare(sample)
+                        candidates=selected_material(d) if boundary_scope!='D' else []
+                        if boundary_scope!='D':
+                            bind_selected_prepared(session,d)
+                            sample=selected_sample(d,session)
+                            session.prepare(sample)
                     from material import hydrate_packets
                     # Node training consumes only its frozen target packets.
                     # Hydrating every historical S2/D packet first introduced
@@ -418,11 +1089,19 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
                             request_id=p['request_id'],wire_sha256=p['wire_sha256']) for p in targets],
                             outcome_used=False,trainable=False))
                     d_runtimes={}
-                    if 'node_input_ref' not in d['record']['online']:
+                    if boundary_scope=='D':
+                        require(not screened, 'D boundary requires its original frozen upstream')
+                        targets,d_runtimes,terminal_context=prepare_boundary_d(session,d)
+                        target, = targets
+                        terminal_context['sampled_wire']=transform(target,[])['wire_sha256']
+                        require(digest(boundary_context(terminal_context,targets))==
+                                boundary_inputs[d['record']['recording_ref_id']], 'prepared D input changed')
+                    elif 'node_input_ref' not in d['record']['online']:
                         targets=hydrate_packets(session,d,targets,d_runtimes=d_runtimes)
                     require(targets and set(p['stage'] for p in targets)==set(snap['target_nodes']),'selected frozen target packets missing')
                     for packet in targets:
-                        p=transform(packet,[])
+                        parents=[packet['frozen_s1_request_id']] if screened and packet['stage']=='S2' else []
+                        p=transform(packet,parents)
                         if screened:
                             parser=screened_parsers[p['stage']]
                         elif p['stage']=='P':
@@ -437,13 +1116,12 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
                             # exact runtime. Consume it once within this episode;
                             # do not repeat knowledge/source restoration.
                             runtime,packet=d_runtimes.pop(packet['request_id'])
-                            p=transform(packet,[])
                             original_request=runtime.request
                             runtime.request=lambda inner:transform(original_request(inner),[])
                             session.runtime[p['sample_id']]=runtime
                             parser=lambda q,r:session.parse_d([q],[r])
                         if concurrency>1 or batch_dispatch:
-                            require(len(targets)==1 and (p['stage']=='P' or (screened and p['stage']=='S1')),'expected one independent wire')
+                            require(len(targets)==1 and (p['stage']=='P' or (screened and p['stage'] in ('S1','S2'))),'expected one independent wire')
                             admit(p)
                             supply=ep/'SUPPLY.json'
                             if not supply.exists():
@@ -454,16 +1132,13 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
                             return transport,p,finish
                         call(p,parser)
                 else:
-                    from rails import session_for,bind_branches,bind_selected_prepared
-                    session=session_for(Session,c,ep,identity)
-                    from rails import bind_selected_features
-                    bind_selected_features(session,d)
-                    sample=selected_sample(d,session)
-                    prepared=session.prepare(sample)['prepared'];event=session.retrieve(sample)
-                    # Full screen owns eligibility. If actual retrieval identity
-                    # changed this is an error, never a new ineligible exclusion.
-                    if config.get('prepare_mode')!='domain_boundary_acquisition':
-                        require(annotation['gold_intent_id'] in event['actual_returned_ranked_intent_ids'],'retrieval changed from admitted screen; no ineligible/refill')
+                    from rails import bind_branches
+                    session,sample,prepared,event=prepare_system_roots(config,d,annotation,ep,identity)
+                    if boundary_scope=='system':
+                        terminal_context=boundary_system_context(sample,prepared,event)
+                        roots=session.p(prepared,event)+session.s1(prepared)
+                        require(digest(boundary_context(terminal_context,roots))==
+                                boundary_inputs[d['record']['recording_ref_id']], 'prepared system input changed')
                     stages=dict(prepare=dict(output=dict(prepared=prepared)))
                     # Current per-episode journal identity is consumed by the
                     # original closure verifier for all node receipts.
@@ -473,18 +1148,61 @@ def capture(config,root,*,execution_enabled=False,lease=None,draw_index=None,lan
                     from rails import bind_p
                     bind_p(actual_adapter)
                     bind_branches(actual_adapter,transform)
-                    ps=[transform(p,[]) for p in session.p(prepared,event)]
-                    execute_system(session,sample,prepared,stages,ps,call,transform)
+                    if boundary_scope=='system':
+                        ps=[transform(p,[]) for p in roots if p['stage']=='P']
+                        s1_roots=[transform(p,[]) for p in roots if p['stage']=='S1']
+                    else:
+                        ps=[transform(p,[]) for p in session.p(prepared,event)]
+                        s1_roots=None
+                    def seal_parents(packets):
+                        seal_native_parents(ep,session,d,prepared,packets,pending,
+                            profile_ref=c['profile_ref'],protocol_ref=protocol_ref)
+                    sink=seal_parents if route_evidence else None
+                    if sdk:
+                        pipeline = SystemStages(session,sample,prepared,stages,ps,transform,
+                                                parent_sink=sink,s1_roots=s1_roots)
+                        return sample['sample_id'],pipeline,admit,consume,transport,close_episode
+                    if workflow_batch:
+                        def workflow():
+                            steps = system_stages(session, sample, prepared, stages, ps, transform,
+                                                  concurrent_roots=True, parent_sink=sink)
+                            replies = None
+                            while True:
+                                try:
+                                    stage = steps.send(replies)
+                                except StopIteration:
+                                    return close_episode()
+                                requests = []
+                                for packet, parser in stage:
+                                    admit(packet)
+                                    def finish(reply, packet=packet, parser=parser):
+                                        return consume(packet, parser, reply)[1]
+                                    requests.append((transport, packet, finish))
+                                replies = yield requests
+                        return workflow()
+                    execute_system(session,sample,prepared,stages,ps,call,transform,parent_sink=sink)
                 return close_episode()
             for replicate in range(replicates):
                 saved=directory/f'episode-{replicate}'/'GENERATED.json'
                 if saved.exists():
                     remember(replicate,read(pin(saved)))
-                elif concurrency==1 and not batch_dispatch:
+                elif concurrency==1 and not batch_dispatch and not workflow_batch:
                     remember(replicate,prepare_episode(replicate))
                 else:
-                    yield prepare_episode(replicate),lambda episode,k=replicate:remember(k,episode)
-        dispatch_draws(plan['draws'],prepare_draw,concurrency,c.get('dispatch_unit','recording'))
+                    work = prepare_episode(replicate)
+                    store = lambda episode,k=replicate:remember(k,episode)
+                    yield (*work,store) if sdk else (work,store)
+        if sdk:
+            workflows = (work for draw in plan['draws'] for work in prepare_draw(draw))
+            metrics = dispatch_native_workflows(workflows, concurrency, sdk, demand=c.get('train_demand'))
+        elif workflow_batch:
+            workflows = (work for draw in plan['draws'] for work in prepare_draw(draw))
+            metrics = dispatch_workflows(workflows, concurrency)
+        else:
+            metrics = dispatch_draws(plan['draws'],prepare_draw,concurrency,unit,prepare_ahead=prepare_ahead)
+        if config.get('finite_capture') and metrics is not None:
+            save(root.parent/'lease'/lane/'timing'/f'{time.time_ns()}.json',
+                 dict(metrics,lane=lane,run=plan['version'],completion=outcomes))
     if draw_index is None and lane is None:
         close_generation(root,plan)
 
@@ -497,32 +1215,93 @@ def close_generation(root,plan):
         next='original NativeOmniWorker current/reference same-action capture -> consumer -> configured_update',automatic_next_cohort=False))
 
 
-def execute_system(session,sample,prepared,stages,ps,call,transform):
+def execute_system(session,sample,prepared,stages,ps,call,transform,*,parent_sink=None):
     """Original independent P/S1 roots, S1->S2, original terminal D route."""
-    pr=[call(p,lambda q,r:session.parse_p([q],[r]))[1] for p in ps]
-    s1=session.s1(prepared)
-    sr=[call(p,lambda q,r:session.parse_s('S1',[q],[r])[0])[1] for p in s1]
-    # Original prepare_s2 computes supplied types from all parsed S1 branches,
-    # including retained partial failures. P failure never suppresses this root.
-    s2=session.s2(prepared,sr,s1)
-    r2=[call(p,lambda q,r:session.parse_s('S2',[q],[r])[0])[1] for p in s2]
-    for n,pp,rr in (('P',ps,pr),('S1',s1,sr),('S2',s2,r2)):
-        stages[n]=dict(status='done',transport_packets=pp,transport_replies=rr)
-    # Session.p cached its plain packet before sampling. Original advance must
-    # replay the actual sampled root, just as close_source receives in stages.
-    session.prepared[sample['sample_id']]['P']=ps[0]
-    session.prepared[sample['sample_id']]['S1']=s1
-    observed={n:{p['request_id']:r['native_envelope'] for p,r in zip(stages[n]['transport_packets'],stages[n]['transport_replies'])} for n in ('P','S1','S2')}
-    # SAME original terminal contract decides whether the closed Source can D.
-    state=session.collector(sample['sample_id']).advance(session.prepared[sample['sample_id']],observed)['terminal_contract']
-    if not state['upstream_ready']:return state
-    source=session.close_source(sample,stages)
-    dp=session.d(sample,source)
-    runtime=session.runtime[sample['sample_id']];old_request=runtime.request
-    parent_ids=[p['request_id'] for p in ps+s1+s2]
-    runtime.request=lambda packet:transform(old_request(packet),parent_ids)
-    for p in dp:call(transform(p,parent_ids),lambda x,r:session.parse_d([x],[r]))
-    return state
+    steps = system_stages(session, sample, prepared, stages, ps, transform, parent_sink=parent_sink)
+    replies = None
+    while True:
+        try:
+            stage = steps.send(replies)
+        except StopIteration as done:
+            return done.value
+        replies = [call(packet, parse)[1] for packet, parse in stage]
+
+
+class SystemStages:
+    """Shared production stage semantics for legacy and SDK capture."""
+
+    def __init__(self, session, sample, prepared, stages, ps, transform, *, parent_sink=None,
+                 s1_roots=None):
+        self.session = session
+        self.sample = sample
+        self.prepared = prepared
+        self.stages = stages
+        self.ps = ps
+        self.transform = transform
+        self.parent_sink = parent_sink
+        self.s1_roots = s1_roots
+        self.terminal = None
+
+    def calls(self, node):
+        session = self.session
+        require(all(parent in self.stages for parent in dict(SYSTEM_DAG)[node]), 'stage has unfinished parents')
+        if node=='P':
+            return [(p,lambda q,r:session.parse_p([q],[r])) for p in self.ps]
+        if node in ('S1','S2'):
+            if node=='S1':
+                packets = session.s1(self.prepared) if self.s1_roots is None else self.s1_roots
+            else:
+                s1 = self.stages['S1']
+                packets = session.s2(self.prepared,s1['transport_replies'],s1['transport_packets'])
+            return [(p,lambda q,r:session.parse_s(node,[q],[r])[0]) for p in packets]
+
+        sid = self.sample['sample_id']
+        stages = self.stages
+        parents = {n:stages[n]['transport_packets'] for n in ('P','S1','S2')}
+        # The original closure must verify the actual sampled wire from each branch.
+        session.prepared[sid].update(P=parents['P'][0], S1=parents['S1'])
+        observed = {n:{p['request_id']:r['native_envelope'] for p,r in
+                      zip(packets,stages[n]['transport_replies'],strict=True)}
+                    for n,packets in parents.items()}
+        self.terminal = session.collector(sid).advance(session.prepared[sid],observed)['terminal_contract']
+        if not self.terminal['upstream_ready']:
+            return []
+        if self.parent_sink is not None:
+            self.parent_sink(parents)
+        source = session.close_source(self.sample,stages)
+        packets = session.d(self.sample,source)
+        runtime = session.runtime[sid]
+        old_request = runtime.request
+        parent_ids = [p['request_id'] for group in parents.values() for p in group]
+        runtime.request = lambda packet:self.transform(old_request(packet),parent_ids)
+        return [(self.transform(p,parent_ids),lambda q,r:session.parse_d([q],[r])) for p in packets]
+
+    def accept(self, node, packets, replies):
+        require(node not in self.stages and len(packets)==len(replies), 'stage receipt differs')
+        self.stages[node] = dict(status='done',transport_packets=packets,transport_replies=replies)
+        if node=='S1' and self.parent_sink is not None:
+            self.parent_sink(dict(S1=packets))
+
+
+def system_stages(session, sample, prepared, stages, ps, transform, *, concurrent_roots=False, parent_sink=None):
+    """Legacy batching uses the same stage builders and terminal contract."""
+    pipeline = SystemStages(session,sample,prepared,stages,ps,transform,parent_sink=parent_sink)
+    p_calls = pipeline.calls('P')
+    if concurrent_roots:
+        s1 = pipeline.calls('S1')
+        roots = yield p_calls + s1
+        pipeline.accept('P',ps,roots[:len(ps)])
+        pipeline.accept('S1',[p for p,_ in s1],roots[len(ps):])
+    else:
+        pipeline.accept('P',ps,(yield p_calls))
+        s1 = pipeline.calls('S1')
+        pipeline.accept('S1',[p for p,_ in s1],(yield s1))
+    s2 = pipeline.calls('S2')
+    pipeline.accept('S2',[p for p,_ in s2],(yield s2))
+    decision = pipeline.calls('D')
+    if decision:
+        pipeline.accept('D',[p for p,_ in decision],(yield decision))
+    return pipeline.terminal
 
 
 def finalize_on_worker(worker,adapted,native_config,root,rank,*,directory=None,
@@ -883,7 +1662,7 @@ class PreparedPacketCache:
         return value
 
 
-def prepare_packet(processor,packet):
+def prepare_packet(processor,packet,*,renderer=None):
     """Same processor/waveform boundary as original prepare_cpu, no model load."""
     import io
     import numpy as np
@@ -897,8 +1676,9 @@ def prepare_packet(processor,packet):
                     require(rate==16000 and wave.ndim==1,'original mono16k wire required')
                     wave=np.pad(wave,(0,(-len(wave))%160));waves.append(wave);m['content'][i]=dict(type='audio',audio=wave)
     require(waves,'original audio required')
-    protocol=load(BASE/'rollout-capture-contract/capture.py','actor_prompt_contract')
-    prompt=protocol.render_prompt(processor,messages,packet['wire'])
+    if renderer is None:
+        renderer=load(BASE/'rollout-capture-contract/capture.py','actor_prompt_contract').render_prompt
+    prompt=renderer(processor,messages,packet['wire'])
     enc=processor(text=[prompt],audio=waves,sampling_rate=16000,return_tensors='pt',padding=True,truncation=False)
     return dict(encoded=dict(enc),waves=waves,prompt=prompt)
 

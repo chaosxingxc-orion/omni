@@ -17,19 +17,28 @@ class UnresolvedTrainRoute(ValueError):
 
 
 def reserve(cfg, read_ref, *, anchor, environment, upstream, packages, quotas, geometry, before=None,
-            resolve=None, distinct_recording_window_packages=None):
+            resolve=None, distinct_recording_window_packages=None, dispatch=None, debt=None, feedback=None, journal=None):
     """Reserve model-independent inputs, before waiting for anchor score tables."""
-    streams = TaskTrainSources(cfg['sources'], read_ref)
+    streams = TaskTrainSources.from_config(cfg, read_ref)
     cursors = streams.initial() if before is None else before
     slots, bindings, reservations, used = [], {}, [], set()
     indexes={}
 
-    def admissible(node, row):
-        doc = read_ref(row['input_ref'])
+    if dispatch is not None:
+        check('shared_dataset_ref' in cfg and distinct_recording_window_packages,
+              'ready dispatch requires independent official cursors and fixed recording geometry')
+        debt = dict.fromkeys(quotas, 0) if debt is None else dict(debt)
+        check(debt.keys()==quotas.keys() and all(type(v) is int for v in debt.values())
+              and sum(debt.values())==0, 'invalid carried producer debt')
+
+    def admissible(node, row, *, cached_only=False):
+        doc = (dict(schema='omni-shared-train-row-v1', **row) if 'row_index' in row else read_ref(row['input_ref']))
         evidence = row['input_ref']
-        if doc['schema']=='omni-native-task-recording-v1':
+        if doc['schema'] in ('omni-native-task-recording-v1','omni-shared-train-row-v1'):
             check(resolve is not None, 'stable TRAIN source requires a generation materializer')
-            evidence = resolve(node,row,doc)
+            evidence = resolve.cached(node,row,doc) if cached_only else resolve(node,row,doc)
+            if cached_only and evidence is None:
+                return None
             doc = read_ref(evidence)
         check(doc['schema']=='omni-native-train-candidate-index-v1' and doc['split']=='TRAIN'
               and doc['scope']==node and doc['recording']==row['recording']
@@ -46,10 +55,42 @@ def reserve(cfg, read_ref, *, anchor, environment, upstream, packages, quotas, g
         if distinct_recording_window_packages is not None and ordinal % distinct_recording_window_packages == 0:
             excluded_recordings=set()
         indexes.clear()
-        reservation = streams.reserve(cursors, quotas, admissible, anchor=anchor,
+        if dispatch is not None:
+            from recording_dispatch import mix_package
+            from collections import Counter
+            def notify(selected, counts):
+                if feedback is None:
+                    return
+                demand = {n:max(0, quotas[n]*min(dispatch['lookahead_packages'],packages-ordinal)
+                                +debt[n]-len(selected[n])) for n in quotas}
+                totals = {n:Counter(counts[n]) for n in quotas}
+                for old in reservations[-dispatch['lookahead_packages']:]:
+                    for n in quotas:
+                        totals[n].update(old['counts'][n])
+                rates = {n:(1+t['admitted'])/(1+sum(t[k] for k in
+                    ('admitted','unreachable','missing_label','no_signal'))) for n,t in totals.items()}
+                feedback(dict(anchor=anchor, demand=demand, yield_rate=rates))
+            saved = journal(ordinal,None) if journal else None
+            if saved is None:
+                notify(dict.fromkeys(quotas, ()),dict.fromkeys(quotas, {}))
+                cached = (lambda n,r:admissible(n,r,cached_only=True)) if hasattr(resolve,'cached') else None
+                reservation = mix_package(streams,cursors,quotas,admissible,cached,
+                    debt=debt,anchor=anchor,scan_limit=cfg['scan_limit_per_scope'],used=used,
+                    excluded_recordings=excluded_recordings,notify=notify)
+            else:
+                reservation = saved
+                check(reservation['anchor']==anchor and reservation['before']==cursors
+                      and reservation['quotas']==quotas and reservation['debt_before']==debt
+                      and reservation['digest']==identity({k:v for k,v in reservation.items() if k!='digest'}),
+                      'stale mixed package reservation')
+            debt = reservation['debt_after']
+        else:
+            reservation = streams.reserve(cursors, quotas, admissible, anchor=anchor,
                                       scan_limit=cfg['scan_limit_per_scope'], used=used,
                                       excluded_recordings=excluded_recordings)
         missing = {node for node, quota in quotas.items() if len(reservation['selected'][node]) != quota}
+        if dispatch is not None and sum(map(len,reservation['selected'].values()))==sum(quotas.values()):
+            missing.clear()
         if missing:
             deficits = []
             for node in sorted(missing):
@@ -62,15 +103,18 @@ def reserve(cfg, read_ref, *, anchor, environment, upstream, packages, quotas, g
                 count = len(reservation['selected'][node])
                 evidence = dict(sorted(reservation['counts'][node].items()))
                 deficits.append(f'{node} {count}/{quotas[node]} ({reason}, {evidence})')
+            if dispatch:
+                deficits.insert(0,f"{sum(map(len,reservation['selected'].values()))}/{sum(quotas.values())} distinct ready")
             message = f"TRAIN package {ordinal + 1}/{packages} incomplete: {'; '.join(deficits)}"
-            if missing <= reservation['held'].keys():
+            if missing <= reservation['held'].keys() or dispatch is not None and reservation['held']:
                 raise UnresolvedTrainRoute(message)
             raise ValueError(message)
         slot = []
         for scope, rows in reservation['selected'].items():
             for row in rows:
                 used.add((scope,row['recording']))
-                index = indexes[scope,row['recording']]
+                key = scope,row['recording']
+                index = indexes[key] if key in indexes else read_ref(row['evidence_ref'])
                 if excluded_recordings is not None:
                     excluded_recordings.add(index['source_reference'])
                 for state in index['states']:
@@ -82,6 +126,8 @@ def reserve(cfg, read_ref, *, anchor, environment, upstream, packages, quotas, g
                         source=row['source'], source_offset=row['offset'], source_ref=row['evidence_ref'],
                         factor_lengths=state['factor_lengths'])
         pack_pg_groups([bindings[g['group']]['factor_lengths'] for g in slot],geometry)
+        if journal and dispatch is not None and saved is None:
+            journal(ordinal,reservation)
         cursors = reservation['after']
         reservations.append(reservation)
         slots.append(slot)
