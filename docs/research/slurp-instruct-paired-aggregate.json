@@ -1,0 +1,101 @@
+{
+  "task": "SLURP end-to-end, official TEST",
+  "model": "Qwen3-Omni-30B-A3B-Instruct",
+  "thinking": false,
+  "A": "direct; sealed score",
+  "B": "frozen system; offline scoring of historical replies",
+  "score_unit": "fractions; joint_exact and valid_answer are counts",
+  "source_summary_sha256": "c2e475c9503657eecb310bcde661089637469a997d82aedb182e2fac820ce081",
+  "official_dataset_sha256": "411f83ce9c5a5f192e8a08a188a4da96290c12a447a23ed495f3815fb82f7e96",
+  "scorer_sha256": "41398367fb699555e11a46eb63895fbb8be2ec41d805d50490ef5515feaaca5c",
+  "scores": {
+    "A": {
+      "samples": 13078,
+      "intent_correct": 6580.0,
+      "intent_accuracy": 0.5031350359382168,
+      "slu_f1": 0.3331134058129719,
+      "slot_f1_exact": 0.1306527127513082,
+      "joint_exact": 2392,
+      "valid_answer": 8615
+    },
+    "B": {
+      "samples": 13078,
+      "intent_correct": 10535.0,
+      "intent_accuracy": 0.8055513075393791,
+      "slu_f1": 0.5175453527603202,
+      "slot_f1_exact": 0.3755007449097832,
+      "joint_exact": 2146,
+      "valid_answer": 13073
+    }
+  },
+  "paired_A_to_B": {
+    "scenario_action_exact": {
+      "1->1": 6118,
+      "0->0": 2081,
+      "1->0": 462,
+      "0->1": 4417
+    },
+    "joint_exact": {
+      "0->0": 9067,
+      "1->1": 527,
+      "0->1": 1619,
+      "1->0": 1865
+    },
+    "valid_answer": {
+      "1->1": 8612,
+      "0->1": 4461,
+      "0->0": 2,
+      "1->0": 3
+    }
+  },
+  "by_gold_slot_presence": {
+    "no_gold_slots": {
+      "A": {
+        "samples": 4768,
+        "intent_correct": 2076.0,
+        "intent_accuracy": 0.4354026845637584,
+        "slu_f1": 0.0,
+        "slot_f1_exact": 0.0,
+        "joint_exact": 1778,
+        "valid_answer": 2824
+      },
+      "B": {
+        "samples": 4768,
+        "intent_correct": 3640.0,
+        "intent_accuracy": 0.7634228187919463,
+        "slu_f1": 0.0,
+        "slot_f1_exact": 0.0,
+        "joint_exact": 626,
+        "valid_answer": 4766
+      }
+    },
+    "with_gold_slots": {
+      "A": {
+        "samples": 8310,
+        "intent_correct": 4504.0,
+        "intent_accuracy": 0.5419975932611312,
+        "slu_f1": 0.34319897359222495,
+        "slot_f1_exact": 0.13541131472284068,
+        "joint_exact": 614,
+        "valid_answer": 5791
+      },
+      "B": {
+        "samples": 8310,
+        "intent_correct": 6895.0,
+        "intent_accuracy": 0.8297232250300842,
+        "slu_f1": 0.5858029580495114,
+        "slot_f1_exact": 0.43489263803680983,
+        "joint_exact": 1520,
+        "valid_answer": 8307
+      }
+    }
+  },
+  "B_empty_gold": {
+    "population": 4768,
+    "valid": 4766,
+    "nonempty": 3833,
+    "intent_correct": 3640,
+    "intent_correct_nonempty": 3014
+  },
+  "B_length_terminated_in_denominator": 5
+}
